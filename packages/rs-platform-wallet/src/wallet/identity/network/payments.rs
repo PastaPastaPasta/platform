@@ -16319,6 +16319,8 @@ mod tests {
             sync_fault: Arc::clone(&real.sync_fault),
             durable_cursors: Arc::clone(&real.durable_cursors),
             generation: Arc::clone(&real.generation),
+            #[cfg(feature = "shielded")]
+            contact_shielded_addresses: real.contact_shielded_addresses.clone(),
             broadcaster: Arc::clone(&broadcaster),
             sdk_writer: Arc::clone(&real.sdk_writer),
             document_erase_gate: Arc::clone(&real.document_erase_gate),
