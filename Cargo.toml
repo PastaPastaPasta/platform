@@ -70,14 +70,14 @@ grovedb-storage = { git = "https://github.com/dashpay/grovedb", tag = "v7.0.0" }
 grovedb-version = { git = "https://github.com/dashpay/grovedb", tag = "v7.0.0" }
 grovedb-epoch-based-storage-flags = { git = "https://github.com/dashpay/grovedb", tag = "v7.0.0" }
 grovedb-commitment-tree = { git = "https://github.com/dashpay/grovedb", tag = "v7.0.0" }
-dashcore = { git = "https://github.com/PastaPastaPasta/rust-dashcore", rev = "8cc4592432336afc0f948048d5f163c7a7cdfe33" }
-dash-network-seeds = { git = "https://github.com/PastaPastaPasta/rust-dashcore", rev = "8cc4592432336afc0f948048d5f163c7a7cdfe33" }
-dash-spv = { git = "https://github.com/PastaPastaPasta/rust-dashcore", rev = "8cc4592432336afc0f948048d5f163c7a7cdfe33" }
-key-wallet = { git = "https://github.com/PastaPastaPasta/rust-dashcore", rev = "8cc4592432336afc0f948048d5f163c7a7cdfe33" }
-key-wallet-manager = { git = "https://github.com/PastaPastaPasta/rust-dashcore", rev = "8cc4592432336afc0f948048d5f163c7a7cdfe33" }
-dash-network = { git = "https://github.com/PastaPastaPasta/rust-dashcore", rev = "8cc4592432336afc0f948048d5f163c7a7cdfe33" }
-dashcore-rpc = { git = "https://github.com/PastaPastaPasta/rust-dashcore", rev = "8cc4592432336afc0f948048d5f163c7a7cdfe33" }
-dashcore-crypto = { git = "https://github.com/PastaPastaPasta/rust-dashcore", rev = "8cc4592432336afc0f948048d5f163c7a7cdfe33" }
+dashcore = { git = "https://github.com/PastaPastaPasta/rust-dashcore", rev = "ee262c069760590da936140e06da3a6132fcac01" }
+dash-network-seeds = { git = "https://github.com/PastaPastaPasta/rust-dashcore", rev = "ee262c069760590da936140e06da3a6132fcac01" }
+dash-spv = { git = "https://github.com/PastaPastaPasta/rust-dashcore", rev = "ee262c069760590da936140e06da3a6132fcac01" }
+key-wallet = { git = "https://github.com/PastaPastaPasta/rust-dashcore", rev = "ee262c069760590da936140e06da3a6132fcac01" }
+key-wallet-manager = { git = "https://github.com/PastaPastaPasta/rust-dashcore", rev = "ee262c069760590da936140e06da3a6132fcac01" }
+dash-network = { git = "https://github.com/PastaPastaPasta/rust-dashcore", rev = "ee262c069760590da936140e06da3a6132fcac01" }
+dashcore-rpc = { git = "https://github.com/PastaPastaPasta/rust-dashcore", rev = "ee262c069760590da936140e06da3a6132fcac01" }
+dashcore-crypto = { git = "https://github.com/PastaPastaPasta/rust-dashcore", rev = "ee262c069760590da936140e06da3a6132fcac01" }
 tokio = { version = "1.54.1", default-features = false }
 tokio-metrics = "0.5"
 
