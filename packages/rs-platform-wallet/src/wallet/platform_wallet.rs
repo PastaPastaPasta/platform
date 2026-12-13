@@ -3028,12 +3028,69 @@ impl PlatformWallet {
         let _config = self.shielded_config_lock.lock().await;
         self.ensure_shielded_bound_on(coordinator)?;
         let keyset = self.derive_spend_keyset(seed, account).await?;
+        self.shielded_token_transfer_admitted(
+            coordinator,
+            &keyset,
+            account,
+            data_contract_id,
+            token_contract_position,
+            recipient,
+            amount,
+            prover,
+        )
+        .await
+    }
+
+    /// Like [`Self::shielded_token_transfer`] with the vault's transient account keys.
+    #[cfg(feature = "shielded")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn shielded_token_transfer_with_keyset<P: OrchardProver>(
+        &self,
+        coordinator: &Arc<NetworkShieldedCoordinator>,
+        keyset: &super::shielded::OrchardKeySet,
+        account: u32,
+        data_contract_id: &Identifier,
+        token_contract_position: TokenContractPosition,
+        recipient: &OrchardAddress,
+        amount: TokenAmount,
+        prover: P,
+    ) -> Result<ShieldedTokenSpendOutcome, PlatformWalletError> {
+        let _admission = self.admit_current_generation(coordinator).await?;
+        let _config = self.shielded_config_lock.lock().await;
+        self.ensure_shielded_bound_on(coordinator)?;
+        self.check_spend_keyset(keyset, account).await?;
+        self.shielded_token_transfer_admitted(
+            coordinator,
+            keyset,
+            account,
+            data_contract_id,
+            token_contract_position,
+            recipient,
+            amount,
+            prover,
+        )
+        .await
+    }
+
+    #[cfg(feature = "shielded")]
+    #[allow(clippy::too_many_arguments)]
+    async fn shielded_token_transfer_admitted<P: OrchardProver>(
+        &self,
+        coordinator: &Arc<NetworkShieldedCoordinator>,
+        keyset: &super::shielded::OrchardKeySet,
+        account: u32,
+        data_contract_id: &Identifier,
+        token_contract_position: TokenContractPosition,
+        recipient: &OrchardAddress,
+        amount: TokenAmount,
+        prover: P,
+    ) -> Result<ShieldedTokenSpendOutcome, PlatformWalletError> {
         token_shielded_transfer(
             &self.sdk,
             coordinator.store(),
             Some(&self.persister),
             self.wallet_id,
-            &keyset,
+            keyset,
             account,
             *data_contract_id,
             token_contract_position,
