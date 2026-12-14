@@ -12352,7 +12352,13 @@ mod token_shielded_transfer_tests {
                     token_anchor: [7; 32],
                     token_proof: vec![8; 64],
                     token_binding_signature: [9; 64],
-                    fee_actions: vec![action.clone(), action],
+                    fee_actions: vec![
+                        SerializedAction {
+                            nullifier: [0xAF; 32],
+                            ..action.clone()
+                        },
+                        action,
+                    ],
                     fee_anchor: [7; 32],
                     fee_proof: vec![8; 64],
                     fee_binding_signature: [9; 64],
@@ -12360,6 +12366,16 @@ mod token_shielded_transfer_tests {
                 },
             ),
         )
+    }
+
+    #[test]
+    fn token_transfer_dispatches_the_fee_bundle() {
+        let st = placeholder_transfer();
+        assert_eq!(
+            ShieldedDispatchKind::of(&st),
+            Some(ShieldedDispatchKind::TokenShieldedTransfer)
+        );
+        assert_eq!(shielded_actions(&st)[0].nullifier, [0xAF; 32]);
     }
 
     fn pending_transfer_entry(

@@ -135,6 +135,8 @@ impl DispatchRefused {
 pub enum ShieldedDispatchKind {
     /// A shielded transfer.
     Transfer,
+    /// A token transfer. The hook journals the credit pool fee bundle.
+    TokenShieldedTransfer,
     /// An unshield to a platform address.
     Unshield,
     /// A withdrawal to a Core address.
@@ -156,6 +158,7 @@ impl ShieldedDispatchKind {
 
         Some(match st {
             StateTransition::ShieldedTransfer(_) => Self::Transfer,
+            StateTransition::TokenShieldedTransferWithShieldedFee(_) => Self::TokenShieldedTransfer,
             StateTransition::Unshield(_) => Self::Unshield,
             StateTransition::ShieldedWithdrawal(_) => Self::Withdraw,
             StateTransition::IdentityTopUpFromShieldedPool(t) => Self::IdentityTopUp {
