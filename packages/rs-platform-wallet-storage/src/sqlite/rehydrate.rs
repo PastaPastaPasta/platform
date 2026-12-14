@@ -11,7 +11,7 @@ use key_wallet::managed_account::managed_account_trait::ManagedAccountTrait;
 use key_wallet::wallet::managed_wallet_info::ManagedWalletInfo;
 use key_wallet::wallet::Wallet;
 use key_wallet::Network;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use platform_wallet::changeset::provider_key_account::{
     rebuild_provider_key_account, ProviderAccountRebuildError,
@@ -86,6 +86,133 @@ fn ecdsa_accounts(
             .map_err(|_| WalletStorageError::AccountRegistrationEntryMismatch)?;
     }
     Ok(accounts)
+}
+
+/// Whether `account_type` is an asset-lock funding key account. Its keys pay
+/// credit outputs inside an asset lock's payload, never a coin, so no rescan
+/// shows which were handed out: its stored pool is the only record of them.
+pub(crate) fn is_funding_key_account(account_type: &AccountType) -> bool {
+    matches!(
+        account_type,
+        AccountType::IdentityRegistration
+            | AccountType::IdentityTopUp { .. }
+            | AccountType::IdentityTopUpNotBoundToIdentity
+            | AccountType::IdentityInvitation
+            | AccountType::AssetLockAddressTopUp
+            | AccountType::AssetLockShieldedAddressTopUp
+    )
+}
+
+/// [`is_funding_key_account`] for a stored `account_type` label.
+pub(crate) fn is_funding_key_label(label: &str) -> bool {
+    [
+        AccountType::IdentityRegistration,
+        AccountType::IdentityTopUp {
+            registration_index: 0,
+        },
+        AccountType::IdentityTopUpNotBoundToIdentity,
+        AccountType::IdentityInvitation,
+        AccountType::AssetLockAddressTopUp,
+        AccountType::AssetLockShieldedAddressTopUp,
+    ]
+    .iter()
+    .any(|account_type| accounts::account_type_db_label(account_type) == label)
+}
+
+/// What [`restore_funding_key_pools`] restored.
+#[derive(Debug, Default)]
+pub(crate) struct FundingKeyRestore {
+    /// Per account, the index at or below which no key may fund a new lock.
+    pub(crate) floors: BTreeMap<AccountType, u32>,
+    /// The scripts of the stored rows that their own pool now holds.
+    pub(crate) restored: HashSet<Vec<u8>>,
+}
+
+/// Restore the stored pools of the asset-lock funding key accounts onto the
+/// skeleton `wallet_info`, whose pools hold only their first gap window.
+///
+/// Each pool is derived through its highest stored row, and every index a
+/// stored row marks used, or that has no row below the highest one, is
+/// marked used: a key there may already be in a lock, so it must resolve for
+/// that lock's resume and never be handed out again. A pool that cannot be
+/// derived that far, or whose derivation disagrees with a stored row, gets a
+/// funding issuance floor at its highest stored index, so no key at or below
+/// it funds a new lock, and is reported as degraded. An account whose rows
+/// cannot be read fails a strict load; a recovery load refuses all funding
+/// from it.
+pub(crate) fn restore_funding_key_pools(
+    conn: &rusqlite::Connection,
+    wallet_id: &platform_wallet::wallet::platform_wallet::WalletId,
+    wallet: &Wallet,
+    wallet_info: &mut ManagedWalletInfo,
+    ctx: &LoadCtx,
+) -> Result<FundingKeyRestore, WalletStorageError> {
+    let mut out = FundingKeyRestore::default();
+    for mut account in wallet_info.accounts.all_accounts_mut() {
+        let account_type = account.managed_account_type().to_account_type();
+        if !is_funding_key_account(&account_type) {
+            continue;
+        }
+        let rows = match core_pool::load_account_pool_rows(conn, wallet_id, &account_type) {
+            Ok(rows) => rows,
+            Err(error) => {
+                ctx.tolerate(LoadSite::RehydrationEnsureDerived, error)?;
+                out.floors.insert(account_type, u32::MAX);
+                continue;
+            }
+        };
+        let key_source = wallet.key_source_for_account(account_type);
+        for pool in account.managed_account_type_mut().address_pools_mut() {
+            let pool_rows: HashMap<u32, &core_pool::StoredPoolRow> = (rows.iter())
+                .filter(|row| row.pool_type == pool.pool_type())
+                .map(|row| (row.address_index, row))
+                .collect();
+            let Some(highest) = pool_rows.keys().max().copied() else {
+                continue;
+            };
+            let mut reached = highest <= MAX_REHYDRATION_DERIVATION_INDEX
+                && derive_through(pool, &key_source, highest).is_ok();
+            let derived = pool.highest_generated().map_or(0, |h| h.saturating_add(1));
+            for index in 0..highest.saturating_add(1).min(derived) {
+                let Some(address) = pool.address_at_index(index) else {
+                    reached = false;
+                    continue;
+                };
+                match pool_rows.get(&index) {
+                    Some(row) if row.script != address.script_pubkey().as_bytes() => {
+                        reached = false;
+                        pool.mark_used(&address);
+                    }
+                    Some(row) => {
+                        if row.used {
+                            pool.mark_used(&address);
+                        }
+                        out.restored.insert(row.script.clone());
+                    }
+                    None => {
+                        pool.mark_used(&address);
+                    }
+                }
+            }
+            if !reached {
+                ctx.note_degraded(
+                    LoadSite::RehydrationEnsureDerived,
+                    SiteCoords {
+                        wallet_id: Some(*wallet_id),
+                        account_type: &account_type,
+                        affected: 1,
+                        detail: Some(&highest),
+                    },
+                    "a funding key pool could not be restored through its highest stored row; \
+                     asset locks funded from this account are refused rather than risk reusing \
+                     a key already handed out",
+                );
+                let floor = out.floors.entry(account_type).or_insert(highest);
+                *floor = (*floor).max(highest);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Restore pre-derived platform-node public keys from typed address-pool rows.

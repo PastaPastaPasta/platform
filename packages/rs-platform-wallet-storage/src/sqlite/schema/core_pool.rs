@@ -590,6 +590,54 @@ pub fn load_typed_pool_entries(
     Ok(out)
 }
 
+/// One stored `core_address_pool` row of an account, as
+/// [`load_account_pool_rows`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StoredPoolRow {
+    pub(crate) pool_type: AddressPoolType,
+    pub(crate) address_index: u32,
+    pub(crate) script: Vec<u8>,
+    pub(crate) used: bool,
+}
+
+/// Every live pool row of one account, keyed by all of the writer's account
+/// discriminators, ordered by pool and index.
+pub(crate) fn load_account_pool_rows(
+    conn: &Connection,
+    wallet_id: &WalletId,
+    account_type: &AccountType,
+) -> Result<Vec<StoredPoolRow>, WalletStorageError> {
+    let k = AccountKey::of(account_type);
+    let mut stmt = conn.prepare_cached(
+        "SELECT pool_type, address_index, length(script), script, used FROM core_address_pool \
+         WHERE wallet_id = ?1 AND account_type = ?2 AND account_index = ?3 \
+           AND key_class = ?4 AND user_identity_id = ?5 AND friend_identity_id = ?6 \
+         ORDER BY pool_type, address_index",
+    )?;
+    let mut rows = stmt.query(params![
+        wallet_id.as_slice(),
+        k.label,
+        k.index,
+        k.key_class,
+        k.user.as_slice(),
+        k.friend.as_slice(),
+    ])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        blob::check_size(row.get::<_, i64>(2)?)?;
+        out.push(StoredPoolRow {
+            pool_type: pool_type_from_i64(row.get(0)?)?,
+            address_index: crate::sqlite::util::safe_cast::i64_to_u32(
+                "core_address_pool.address_index",
+                row.get(1)?,
+            )?,
+            script: row.get(3)?,
+            used: row.get(4)?,
+        });
+    }
+    Ok(out)
+}
+
 /// Identity of the funds account that owns an address, matched against a
 /// `core_address_pool` row. Enough to select one account among funding accounts
 /// that share a numeric `account_index` (Standard BIP44/BIP32 and CoinJoin can

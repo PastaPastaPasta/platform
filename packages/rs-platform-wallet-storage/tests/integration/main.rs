@@ -50,6 +50,7 @@ mod sqlite_error_classification;
 mod sqlite_fk_changeset_ordering;
 mod sqlite_foreign_db_rejection;
 mod sqlite_foreign_keys;
+mod sqlite_funding_key_pool_reload;
 mod sqlite_identity_hard_delete;
 mod sqlite_identity_index_concurrency;
 mod sqlite_identity_index_uniqueness;

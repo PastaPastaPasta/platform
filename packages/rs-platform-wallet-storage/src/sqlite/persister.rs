@@ -21,7 +21,8 @@ use crate::sqlite::config::{FlushMode, LoadPolicy, SqlitePersisterConfig, Synchr
 use crate::sqlite::error::{AutoBackupOperation, WalletStorageError};
 use crate::sqlite::load_ctx::{LoadCtx, LoadDegradation, LoadSite};
 use crate::sqlite::rehydrate::{
-    apply_persisted_core_state, build_wallet, restore_provider_platform_node_pool,
+    apply_persisted_core_state, build_wallet, is_funding_key_label, restore_funding_key_pools,
+    restore_provider_platform_node_pool,
 };
 use crate::sqlite::reports::{CommitReport, DeleteWalletReport};
 use crate::sqlite::schema;
@@ -2047,7 +2048,7 @@ fn load_wallet_snapshot(
     // resolved-but-disagreeing owners for one script means the store
     // cannot say which account may re-issue the address, so the
     // policy decides: strict aborts, recovery keeps the pool owner.
-    let used_core_addresses = {
+    let mut used_core_addresses = {
         let mut union: std::collections::HashMap<
             dashcore::Address,
             Option<schema::core_pool::OwningAccount>,
@@ -2137,6 +2138,24 @@ fn load_wallet_snapshot(
         &wallet,
         birth_height,
     );
+    // The asset-lock funding key pools are restored from their own rows: no
+    // funds account derives their addresses, so the core-state projection
+    // below would only report them as orphaned and unresolved.
+    let funding_keys = restore_funding_key_pools(conn, &wallet_id, &wallet, &mut wallet_info, ctx)
+        .map_err(|e| {
+            PersistenceError::backend(format!(
+                "funding key pool rehydration failed for {}: {e}",
+                hex::encode(wallet_id)
+            ))
+        })?;
+    used_core_addresses.retain(|address, owner| {
+        !(owner
+            .as_ref()
+            .is_some_and(|owner| is_funding_key_label(&owner.account_type))
+            && funding_keys
+                .restored
+                .contains(address.script_pubkey().as_bytes()))
+    });
     // Provider key-material accounts hold no funds, so only the ECDSA
     // half feeds the UTXO/balance projection here. The platform-node
     // pre-derived-key pool is restored separately below.
@@ -2181,9 +2200,7 @@ fn load_wallet_snapshot(
         // FFI hosts' wallet row only. Empty keeps the rescan sweep on its
         // pre-record behaviour here (a rewind per launch, never lossy).
         dashpay_backfill: Default::default(),
-        // This backend restores pools through `apply_persisted_core_state`,
-        // which reports no unreachable funding rows.
-        funding_issuance_floors: Default::default(),
+        funding_issuance_floors: funding_keys.floors,
     })
 }
 
