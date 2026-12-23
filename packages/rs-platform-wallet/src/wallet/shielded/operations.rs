@@ -4611,9 +4611,55 @@ async fn broadcast_identity_create_with_redrive<S: ShieldedStore>(
         reservation,
         st,
         IDENTITY_CREATE_OPERATION,
-        || broadcast_identity_create(sdk, st, identity_id, submitted_public_keys),
+        || async {
+            let created =
+                broadcast_identity_create(sdk, st, identity_id, submitted_public_keys.clone())
+                    .await?;
+            check_created_with_submitted_keys(identity_id, &created.1, &submitted_public_keys)?;
+            Ok(created)
+        },
     )
     .await
+}
+
+/// Refuse an `identity` that does not hold each of the `submitted` keys of
+/// the create it answers for.
+///
+/// The derived id commits to the spent nullifiers only, not to the keys. A
+/// bundle of two or more notes has no padding, so another device with the
+/// same seed that spends the same notes derives the same id, for its own
+/// identity slot and keys. When that create executes first, this one's
+/// result proof and its fetch by id both return the other device's identity.
+/// Recorded at this create's slot it would show an identity the slot's keys
+/// cannot sign for, and leave the slot whose keys it holds looking free.
+///
+/// The create reads as unconfirmed, so its notes and record stay for the
+/// scan, which finds the notes spent by another transition and settles them.
+/// An identity discovery scan finds the identity at its own slot.
+fn check_created_with_submitted_keys(
+    identity_id: Identifier,
+    identity: &Identity,
+    submitted: &BTreeMap<u32, IdentityPublicKey>,
+) -> Result<(), SpendFailure> {
+    let held = submitted.iter().all(|(key_id, key)| {
+        (identity.public_keys().get(key_id))
+            .is_some_and(|held| held.key_type() == key.key_type() && held.data() == key.data())
+    });
+    if held {
+        return Ok(());
+    }
+    warn!(
+        %identity_id,
+        "IdentityCreateFromShieldedPool: the identity on chain holds other keys than the ones \
+         submitted; another transition spending the same notes created it"
+    );
+    Err(PlatformWalletError::ShieldedBroadcastUnconfirmed {
+        identity_id,
+        reason: "the identity holds other keys than the ones submitted: another transition \
+                 spending the same notes created it"
+            .to_string(),
+    }
+    .into())
 }
 
 /// What an identity create is named in the errors its record's save and its
@@ -9127,6 +9173,110 @@ mod redrive_tests {
                  shielded_pending_spends BEGIN SELECT RAISE(FAIL, 'injected'); END;",
             )
             .expect("the trigger");
+    }
+
+    fn created_key(key_id: u32, seed: u8) -> IdentityPublicKey {
+        use dpp::identity::identity_public_key::v0::IdentityPublicKeyV0;
+        use dpp::identity::{KeyType, Purpose, SecurityLevel};
+        IdentityPublicKeyV0 {
+            id: key_id,
+            purpose: Purpose::AUTHENTICATION,
+            security_level: SecurityLevel::MASTER,
+            contract_bounds: None,
+            key_type: KeyType::ECDSA_SECP256K1,
+            read_only: false,
+            data: BinaryData::new(vec![seed; 33]),
+            disabled_at: None,
+        }
+        .into()
+    }
+
+    /// The derived id of a create of two or more notes says which notes were
+    /// spent, not by whom: another device with the seed spending the same
+    /// notes makes the same id with its own slot's keys. The identity found
+    /// under the id counts as this create's only while it holds every key
+    /// submitted; keys it gained since do not matter. One with other keys
+    /// leaves the create unconfirmed, its notes reserved and its record kept.
+    #[tokio::test]
+    async fn should_not_take_an_identity_another_create_of_the_same_notes_made() {
+        let identity_id = Identifier::from(CREATED_IDENTITY);
+        let submitted = BTreeMap::from([(0, created_key(0, 2)), (1, created_key(1, 3))]);
+        let later = BTreeMap::from([
+            (0, created_key(0, 2)),
+            (1, created_key(1, 3)),
+            (2, created_key(2, 4)),
+        ]);
+        let another = BTreeMap::from([(0, created_key(0, 7)), (1, created_key(1, 8))]);
+        let partly = BTreeMap::from([(0, created_key(0, 2)), (1, created_key(1, 8))]);
+        let missing = BTreeMap::from([(0, created_key(0, 2))]);
+        for (what, on_chain, taken) in [
+            ("its own", submitted.clone(), true),
+            ("its own, a key added since", later, true),
+            ("another create's", another, false),
+            ("one key differs", partly, false),
+            ("one key missing", missing, false),
+        ] {
+            let wallet_id = [0x76; 32];
+            let id = SubwalletId::new(wallet_id, 0);
+            let activity_id = [0x7F; 32];
+            let mut sdk = dash_sdk::SdkBuilder::new_mock().build().expect("mock sdk");
+            let on_chain =
+                Identity::new_with_id_and_keys(identity_id, on_chain, sdk.version()).expect(what);
+            sdk.mock()
+                .expect_fetch::<Identity, Identifier>(identity_id, Some(on_chain.clone()))
+                .await
+                .expect("the identity on chain");
+            let sdk = Arc::new(sdk);
+            let dir = tempfile::tempdir().expect("a directory");
+            let path = dir.path().join("tree.sqlite");
+            let mut spend = ReservedSpend::at(&path, id, activity_id).await;
+
+            let result = broadcast_identity_create_with_redrive(
+                &sdk,
+                &spend.store,
+                None,
+                id,
+                &spend.entry,
+                SPEND_ANCHOR,
+                SPEND_ANCHOR_HEIGHT,
+                &spend.notes,
+                &mut spend.reservation,
+                &SpendPath::IdentityCreate.transition(),
+                identity_id,
+                submitted.clone(),
+            )
+            .await;
+            if taken {
+                let (created_id, created) = result.map_err(|f| f.error).expect(what);
+                assert_eq!((created_id, created), (identity_id, on_chain), "{what}");
+                continue;
+            }
+            let failure = result.expect_err(what);
+            assert!(!failure.never_delivered, "{what}: it may have been sent");
+            let store = Arc::clone(&spend.store);
+            let settled = SpendPath::IdentityCreate
+                .settle(spend, wallet_id, id, failure)
+                .await;
+            assert!(
+                SpendPath::IdentityCreate.reads_unconfirmed(&settled),
+                "{what}: {settled:?}"
+            );
+            assert_eq!(
+                spendable_and_status(&store, id, &activity_id).await,
+                (0, ShieldedActivityStatus::Pending),
+                "{what}: the scan settles its notes and row"
+            );
+            assert_eq!(
+                store
+                    .read()
+                    .await
+                    .pending_redrives(id)
+                    .expect("records")
+                    .len(),
+                1,
+                "{what}: its record stays"
+            );
+        }
     }
 
     /// The store at `path` as a restart opens it, the wallet's note loaded
