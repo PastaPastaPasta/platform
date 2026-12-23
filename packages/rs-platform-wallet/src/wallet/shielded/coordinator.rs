@@ -4590,11 +4590,12 @@ mod tests {
             let mut store = coordinator.store().write().await;
             assert_eq!(store.pending_redrives(id).unwrap(), vec![guard.clone()]);
             let entries = store.get_activity(id, 0, usize::MAX).unwrap();
-            assert_eq!(entries.len(), 1);
-            assert_ne!(
-                entries[0].id, guard.activity_id,
-                "scan batch has a different aggregate id"
-            );
+            assert_eq!(entries.len(), 2);
+            for cmx in [unrelated, cmxs[0]] {
+                let receipt_id = compute_activity_id(&[cmx]);
+                assert_ne!(receipt_id, guard.activity_id);
+                assert!(entries.iter().any(|entry| entry.id == receipt_id));
+            }
             let mut note = test_note([2; 32], 2, false);
             note.cmx = cmxs[1];
             store.save_note(id, &note).unwrap();

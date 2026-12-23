@@ -31,7 +31,7 @@ use grovedb_commitment_tree::{
 use rand::{rngs::OsRng, RngCore};
 use tokio_util::sync::CancellationToken;
 
-use super::activity::ShieldedActivityEntry;
+use super::activity::{ShieldedActivityEntry, ShieldedActivityKind};
 use super::balance::{ShieldedBalanceSource, ShieldedLocalBalanceState};
 use super::keys::AccountViewingKeys;
 use super::{
@@ -402,9 +402,15 @@ async fn should_publish_nothing_when_cancelled_and_match_an_uninterrupted_scan_a
         "the uninterrupted scan finds both receipts: {summary:?}"
     );
     let expected = activity(&baseline).await;
-    assert_eq!(expected.len(), 1, "both receipts share one cluster");
-    assert_eq!(expected[0].amount, FIRST_VALUE + SECOND_VALUE);
-    assert_eq!(expected[0].note_cmxs.len(), 2);
+    assert_eq!(expected.len(), 2, "each receipt has its own entry");
+    for (note, amount) in [(&first, FIRST_VALUE), (&second, SECOND_VALUE)] {
+        assert!(expected.iter().any(|row| {
+            row.kind == ShieldedActivityKind::Received
+                && row.amount == amount
+                && row.note_cmxs.len() == 1
+                && row.note_cmxs[0].as_slice() == note.cmx.as_slice()
+        }));
+    }
 
     // Pass 1: the stop lands after the first chunk is committed.
     let (sdk, count) = two_chunk_pool(&first, &second).await;
