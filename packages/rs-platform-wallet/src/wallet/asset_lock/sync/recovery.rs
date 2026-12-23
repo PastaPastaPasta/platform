@@ -6226,11 +6226,12 @@ mod tests {
     // Input cap on resume (dashpay/platform#5714)
     // -----------------------------------------------------------------
 
-    /// A tracked row whose transaction was built by the build-only API,
-    /// which applies no input cap: `coins` coins of 10 000 duffs under a
-    /// recording broadcaster and persister, with the lock tracked at
-    /// `status` the way a row from before the pre-broadcast check, or from
-    /// that API, is restored.
+    /// A tracked row whose transaction was built by the build-only API:
+    /// `coins` coins of 10 000 duffs under a recording broadcaster and
+    /// persister, with the lock tracked at `status` the way a row from before
+    /// the pre-broadcast check is restored. key-wallet refuses to build an
+    /// asset lock over 100 inputs, so `padding` unsigned inputs appended after
+    /// the build stand in for a row built before that cap.
     struct SmallCoinRow {
         wallet_manager: Arc<RwLock<WalletManager<PlatformWalletInfo>>>,
         wallet_id: WalletId,
@@ -6242,7 +6243,12 @@ mod tests {
     }
 
     impl SmallCoinRow {
-        async fn tracked(coins: usize, amount_duffs: u64, status: AssetLockStatus) -> Self {
+        async fn tracked(
+            coins: usize,
+            amount_duffs: u64,
+            padding: u8,
+            status: AssetLockStatus,
+        ) -> Self {
             let (wallet_manager, wallet_id, _generation, signer) =
                 crate::test_support::funded_wallet_manager_with_outputs(
                     StandardAccountType::BIP44Account,
@@ -6265,7 +6271,7 @@ mod tests {
                 Arc::clone(&broadcaster),
                 WalletPersister::new(wallet_id, Arc::clone(&persistence) as Arc<_>),
             );
-            let (transaction, _path) = manager
+            let (mut transaction, _path) = manager
                 .build_asset_lock_transaction(
                     amount_duffs,
                     0,
@@ -6274,7 +6280,11 @@ mod tests {
                     &signer,
                 )
                 .await
-                .expect("the build-only API applies no input cap");
+                .expect("the coins cover the lock");
+            transaction.input.extend((0..padding).map(|byte| TxIn {
+                previous_output: OutPoint::new(Txid::from([byte; 32]), 0),
+                ..Default::default()
+            }));
             let out_point = OutPoint::new(transaction.txid(), 0);
             {
                 let mut wm = wallet_manager.write().await;
@@ -6308,10 +6318,8 @@ mod tests {
             }
         }
 
-        /// A row over the cap: 100 coins of 10 000 duffs cover 1 000 000
-        /// only before the fee, so the lock takes more than 100 inputs.
         async fn oversized(status: AssetLockStatus) -> Self {
-            let row = Self::tracked(120, 1_000_000, status).await;
+            let row = Self::tracked(100, 980_000, 2, status).await;
             assert!(
                 row.transaction.input.len() > 100,
                 "fixture must exceed the cap"
@@ -6404,7 +6412,7 @@ mod tests {
     /// Exactly the cap still re-sends: the check is `>`, as on the build.
     #[tokio::test]
     async fn should_still_re_broadcast_a_resumed_lock_of_exactly_100_inputs() {
-        let row = SmallCoinRow::tracked(100, 980_000, AssetLockStatus::Built).await;
+        let row = SmallCoinRow::tracked(100, 980_000, 0, AssetLockStatus::Built).await;
         assert_eq!(row.transaction.input.len(), 100);
 
         let error = row

@@ -3048,8 +3048,8 @@ mod tests {
                 wm.get_wallet_info(&wallet_id)
                     .expect("info")
                     .account_generation(),
-                1,
-                "registering a contact account must invalidate the prior filter-scan generation"
+                2,
+                "the added account and the rewind each invalidate the prior filter-scan generation"
             );
             assert_eq!(
                 wm.get_wallet_info(&wallet_id)
@@ -3114,7 +3114,7 @@ mod tests {
         let info = wm.get_wallet_info(&wallet_id).expect("info");
         assert_eq!(
             info.account_generation(),
-            1,
+            2,
             "a duplicate must not bump generation"
         );
         assert_eq!(
