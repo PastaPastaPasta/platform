@@ -14,11 +14,12 @@ use key_wallet::managed_account::managed_account_collection::ManagedAccountColle
 use key_wallet::transaction_checking::account_checker::TransactionCheckResult;
 use key_wallet::transaction_checking::TransactionContext;
 use key_wallet::transaction_checking::WalletTransactionChecker;
+use key_wallet::wallet::managed_wallet_info::helpers::WalletConflictSweep;
 use key_wallet::wallet::managed_wallet_info::managed_account_operations::ManagedAccountOperations;
 use key_wallet::wallet::managed_wallet_info::wallet_info_interface::{
     ApplyChainLockOutcome, Truncation, WalletInfoInterface,
 };
-use key_wallet::wallet::managed_wallet_info::TransactionRecord;
+use key_wallet::wallet::managed_wallet_info::{DismissalChange, TransactionRecord};
 use key_wallet::{Network, Utxo, Wallet, WalletCoreBalance};
 
 use super::platform_wallet::PlatformWalletInfo;
@@ -229,6 +230,46 @@ impl WalletInfoInterface for PlatformWalletInfo {
             }
         }
         changed
+    }
+
+    fn is_dismissed(&self, txid: &Txid) -> bool {
+        self.core_wallet.is_dismissed(txid)
+    }
+
+    fn refetch_on_lock(&self, txid: &Txid) -> bool {
+        self.core_wallet.refetch_on_lock(txid)
+    }
+
+    fn dismiss_spend(&mut self, tx: &Transaction) -> bool {
+        self.core_wallet.dismiss_spend(tx)
+    }
+
+    fn undismiss(&mut self, txid: &Txid) {
+        self.core_wallet.undismiss(txid)
+    }
+
+    fn take_dismissal_changes(&mut self) -> Vec<DismissalChange> {
+        self.core_wallet.take_dismissal_changes()
+    }
+
+    fn dismissal_pending(&self) -> bool {
+        self.core_wallet.dismissal_pending()
+    }
+
+    fn drop_unreported_dismissals(&mut self) {
+        self.core_wallet.drop_unreported_dismissals()
+    }
+
+    fn unconfirmed_spent_outpoints(&self) -> BTreeMap<OutPoint, BTreeSet<Txid>> {
+        self.core_wallet.unconfirmed_spent_outpoints()
+    }
+
+    fn sweep_conflicts_only(
+        &mut self,
+        tx: &Transaction,
+        context: &TransactionContext,
+    ) -> WalletConflictSweep {
+        self.core_wallet.sweep_conflicts_only(tx, context)
     }
 
     fn last_applied_chain_lock(&self) -> Option<&ChainLock> {

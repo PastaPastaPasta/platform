@@ -8,6 +8,7 @@ use rusqlite::OptionalExtension;
 
 use crate::sqlite::config::LoadPolicy;
 use crate::sqlite::error::WalletStorageError;
+use crate::sqlite::schema::core_dismissed_txids;
 use refinery_core::error::WrapMigrationError;
 
 mod legacy_v008;
@@ -64,6 +65,10 @@ fn run_with_runner(
     };
     // Grouped reports never claim that rolled-back migrations were applied.
     let report = runner.set_grouped(true).run(&mut driver)?;
+    driver
+        .tx
+        .execute_batch(core_dismissed_txids::CREATE_TABLE_SQL)
+        .migration_err("create the dismissed transactions table", None)?;
     driver
         .tx
         .commit()

@@ -313,3 +313,68 @@ async fn should_ask_to_reapply_the_block_of_a_spend_seen_before_its_funding() {
         .any(|record| record.txid == spend.txid()));
     assert!(info.unrecorded_spend_heights(&funding).is_empty());
 }
+
+/// The trait's defaults dismiss nothing, hold back no spend and sweep
+/// nothing, so each of these calls must reach the core wallet, also
+/// when the manager asks on dash-spv's behalf.
+#[tokio::test]
+async fn should_forward_the_dismissal_and_sweep_calls() {
+    use crate::manager::accessors::txo_inventory_tests::{funding, in_block, manager_with};
+
+    let ctx = TestWalletContext::new_random();
+    let funded = funding(ctx.receive_address.script_pubkey(), 0x61, 6_000);
+    let coin = OutPoint::new(funded.txid(), 0);
+    let mut payment = spending(coin);
+    payment.output = vec![TxOut {
+        value: 5_000,
+        script_pubkey: ScriptBuf::new_op_return(&[2]),
+    }];
+    let mut winner = spending(coin);
+    winner.output = vec![TxOut {
+        value: 4_000,
+        script_pubkey: ScriptBuf::new_op_return(&[3]),
+    }];
+    let payment = ctx.signed(payment, &[&funded]).await;
+    let (mut wm, wallet_id) = manager_with(ctx);
+    let (wallet, info) = wm.get_wallet_mut_and_info_mut(&wallet_id).expect("wallet");
+    assert!(
+        info.check_core_transaction(&funded, in_block(100), wallet, true, true)
+            .await
+            .is_relevant
+    );
+    assert!(
+        info.check_core_transaction(&payment, TransactionContext::Mempool, wallet, true, true)
+            .await
+            .is_relevant
+    );
+    assert_eq!(
+        info.unconfirmed_spent_outpoints(),
+        BTreeMap::from([(coin, BTreeSet::from([payment.txid()]))])
+    );
+
+    let block = in_block(101).block_info().copied().expect("mined");
+    let sweep = info.sweep_conflicts_only(&winner, &TransactionContext::InChainLockedBlock(block));
+    assert_eq!(sweep.txids, vec![payment.txid()]);
+    assert!(info.unconfirmed_spent_outpoints().is_empty());
+    assert!(info.dismissal_pending());
+    info.drop_unreported_dismissals();
+    assert!(!info.dismissal_pending());
+    assert!(info.take_dismissal_changes().is_empty());
+    assert!(info.is_dismissed(&payment.txid()));
+    assert!(WalletInterface::is_dismissed(&wm, &payment.txid()));
+    assert!(WalletInterface::refetch_on_lock(&wm, &payment.txid()));
+
+    let (_, info) = wm.get_wallet_mut_and_info_mut(&wallet_id).expect("wallet");
+    let child = spending(OutPoint::new(payment.txid(), 0));
+    assert!(info.dismiss_spend(&child));
+    assert!(info.is_dismissed(&child.txid()));
+    info.undismiss(&payment.txid());
+    assert!(!info.is_dismissed(&payment.txid()));
+    assert_eq!(
+        info.take_dismissal_changes(),
+        vec![DismissalChange::Forgotten(payment.txid())]
+    );
+    assert!(!info.is_dismissed(&child.txid()));
+    assert!(info.refetch_on_lock(&child.txid()));
+    assert!(WalletInterface::refetch_on_lock(&wm, &child.txid()));
+}

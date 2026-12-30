@@ -24,8 +24,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::changeset::changeset::{
     coalesce_account_records, fold_same_txid_records, merge_payment_overlays, AssetLockChangeSet,
-    ChainTruncation, CoreChangeSet, HighestUsedIndexes, PaymentOverlay, PlatformWalletChangeSet,
-    SweepBatch, UtxoCreditVerdict,
+    ChainTruncation, CoreChangeSet, DismissalChange, HighestUsedIndexes, PaymentOverlay,
+    PlatformWalletChangeSet, SweepBatch, UtxoCreditVerdict,
 };
 use crate::changeset::commit_queue::{CommitQueue, WalletCommits};
 use crate::changeset::merge::Merge;
@@ -49,6 +49,12 @@ const REFUSED_FORK_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 #[derive(Default)]
 struct AdapterFaultState {
     per_wallet: HashMap<WalletId, bool>,
+    /// Each wallet's dismissal changes no store has accepted yet, in order,
+    /// recorded before any store of the batch runs. A rescan cannot bring an
+    /// abandon back, so a rejected or panicked round's changes go ahead of
+    /// the wallet's next round. `Ok` from a buffering backend clears them,
+    /// so a flush it later drops loses them.
+    unstored_dismissals: HashMap<WalletId, Vec<DismissalChange>>,
 }
 
 impl AdapterFaultState {
@@ -61,6 +67,31 @@ impl AdapterFaultState {
         self.per_wallet.insert(wallet_id, true);
         hard_signal.store(true, Ordering::Relaxed);
     }
+}
+
+/// Moves each wallet's dismissal changes into
+/// [`AdapterFaultState::unstored_dismissals`], behind any carried ones,
+/// before any store runs: a panicking store unwinds past the wallets after
+/// it, and their changes must survive it.
+fn stage_dismissals(batch: &mut BTreeMap<WalletId, WalletBatch>, fault: &mut AdapterFaultState) {
+    for (wallet_id, wallet_batch) in batch.iter_mut() {
+        if !wallet_batch.core.dismissal_changes.is_empty() {
+            fault
+                .unstored_dismissals
+                .entry(*wallet_id)
+                .or_default()
+                .append(&mut wallet_batch.core.dismissal_changes);
+        }
+    }
+}
+
+/// Whether `event` is a sweep's dismissals, which the manager sends right
+/// ahead of the sweep's `TransactionsSwept`: only a sweep reports a
+/// transaction `Dismissed`.
+fn reports_a_sweep_next(event: &WalletEvent) -> bool {
+    use key_wallet::wallet::managed_wallet_info::DismissalChange as Kw;
+    matches!(event, WalletEvent::DismissalsChanged { changes, .. }
+        if changes.iter().any(|change| matches!(change, Kw::Dismissed(_))))
 }
 
 /// Per-drain accounting behind the one-line batch diagnostic.
@@ -692,14 +723,27 @@ async fn run_wallet_event_adapter<P>(
         let mut batch: BTreeMap<WalletId, WalletBatch> = BTreeMap::new();
         let mut closed = false;
         project_event_into_batch(&wallet_manager, &durable_cursors, &event, &mut batch).await;
+        // A sweep's dismissals are sent right ahead of its `TransactionsSwept`, which this round
+        // waits for, past the batch limit if need be, so both are stored in one write.
         let mut folded = 1usize;
-        while folded < ADAPTER_STORE_BATCH_LIMIT {
-            match receiver.try_recv() {
+        let mut awaiting_sweep = reports_a_sweep_next(&event);
+        while folded < ADAPTER_STORE_BATCH_LIMIT || awaiting_sweep {
+            let next = if awaiting_sweep && !cancel.is_cancelled() {
+                tokio::select! {
+                    biased;
+                    recv = receiver.recv() => recv.ok_or(TryRecvError::Disconnected),
+                    _ = cancel.cancelled() => receiver.try_recv(),
+                }
+            } else {
+                receiver.try_recv()
+            };
+            match next {
                 Ok(fork @ WalletEvent::ChainTruncated { .. }) => {
                     next_fork = Some(fork);
                     break;
                 }
                 Ok(event) => {
+                    awaiting_sweep = reports_a_sweep_next(&event);
                     project_event_into_batch(&wallet_manager, &durable_cursors, &event, &mut batch)
                         .await;
                     folded += 1;
@@ -979,7 +1023,7 @@ async fn wait_for_the_store_to_take_a_fork(
 #[cfg_attr(not(test), allow(dead_code))]
 fn commit_batch<P>(
     persister: &P,
-    batch: BTreeMap<WalletId, WalletBatch>,
+    mut batch: BTreeMap<WalletId, WalletBatch>,
     folded: usize,
     fault: &mut AdapterFaultState,
     sync_fault: &AtomicBool,
@@ -990,6 +1034,7 @@ where
     P: RoundStore + ?Sized,
 {
     let mut diag = BatchDiagnostics::new(folded, batch.len());
+    stage_dismissals(&mut batch, fault);
     for (wallet_id, wallet_batch) in batch {
         commit_wallet(
             persister,
@@ -1008,7 +1053,7 @@ where
 #[allow(clippy::too_many_arguments)]
 fn commit_batch_under_writer_lock<P>(
     persister: &P,
-    batch: BTreeMap<WalletId, WalletBatch>,
+    mut batch: BTreeMap<WalletId, WalletBatch>,
     folded: usize,
     batch_wallet_ids: &[WalletId],
     fault: &mut AdapterFaultState,
@@ -1025,6 +1070,7 @@ where
         .iter()
         .map(|(wallet_id, wallet_batch)| (*wallet_id, wallet_batch.advance_epoch))
         .collect();
+    stage_dismissals(&mut batch, fault);
     let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         for (wallet_id, wallet_batch) in batch {
             commit_wallet(
@@ -1079,6 +1125,9 @@ fn commit_wallet<P>(
         advance_epoch: _,
         carries_balance: _,
     } = wallet_batch;
+    if let Some(unstored) = fault.unstored_dismissals.get(&wallet_id) {
+        core.dismissal_changes = unstored.clone();
+    }
     {
         // Sent-payment verdicts reach a host only through the payment-overlay
         // slot, which a persister advertises with `DASHPAY_PAYMENTS`. A host
@@ -1151,6 +1200,9 @@ fn commit_wallet<P>(
             ..PlatformWalletChangeSet::default()
         };
         let store_result = persister.commit_round(wallet_id, cs);
+        if matches!(store_result, Round::Stored | Round::WalletRemoved) {
+            fault.unstored_dismissals.remove(&wallet_id);
+        }
         settled.push(wallet_id);
         match store_result {
             Round::WalletRemoved => tracing::debug!(
@@ -1681,6 +1733,10 @@ async fn build_core_changeset(
         }
         // Stored before this, in a write of its own (`commit_truncation`).
         WalletEvent::ChainTruncated { .. } => CoreChangeSet::default(),
+        WalletEvent::DismissalsChanged { changes, .. } => CoreChangeSet {
+            dismissal_changes: changes.iter().map(DismissalChange::from).collect(),
+            ..CoreChangeSet::default()
+        },
         WalletEvent::SyncHeightAdvanced { wallet_id, height } => {
             // A watermark queued before a rewind must not land after it.
             // `reconcile_dashpay_rescan` lowers the in-memory cursor and
@@ -1782,7 +1838,8 @@ fn sent_payment_evidence(event: &WalletEvent) -> Vec<(String, SentPaymentEvidenc
         // What a fork unmined is for the store to say (`unconfirm_sent_payments`).
         WalletEvent::SyncHeightAdvanced { .. }
         | WalletEvent::ChainLockProcessed { .. }
-        | WalletEvent::ChainTruncated { .. } => Vec::new(),
+        | WalletEvent::ChainTruncated { .. }
+        | WalletEvent::DismissalsChanged { .. } => Vec::new(),
     }
 }
 
@@ -2253,6 +2310,7 @@ impl CoreChangeSet {
             && self.utxo_credit_verdicts.is_empty()
             && self.outpoint_locks.is_empty()
             && self.account_balances.is_empty()
+            && self.dismissal_changes.is_empty()
     }
 }
 

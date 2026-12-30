@@ -391,6 +391,10 @@ impl SqlitePersister {
         }
 
         let _report = crate::sqlite::migrations::run_for_open(&mut conn, config.load_policy)?;
+        // Recovery writes nothing.
+        if config.load_policy != LoadPolicy::Recovery {
+            schema::core_dismissed_txids::drop_settled(&mut conn)?;
+        }
 
         // The open succeeded, so the claim passes to the persister, whose
         // `Drop` releases it.
@@ -2069,6 +2073,7 @@ mod tests {
             "core_address_pool",
             "core_address_pool_retired",
             "core_instant_locks",
+            "core_dismissed_txids",
             "core_locked_outpoints",
             "core_sync_state",
             "core_transactions",

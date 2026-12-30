@@ -76,7 +76,8 @@ fn observing_wallet(event: &WalletEvent) -> Option<&WalletId> {
         | WalletEvent::ChainLockProcessed { .. }
         | WalletEvent::SyncHeightAdvanced { .. }
         | WalletEvent::TransactionsSwept { .. }
-        | WalletEvent::ChainTruncated { .. } => None,
+        | WalletEvent::ChainTruncated { .. }
+        | WalletEvent::DismissalsChanged { .. } => None,
     }
 }
 
@@ -99,6 +100,9 @@ pub(crate) fn observed_spends(event: &WalletEvent) -> Vec<dashcore::OutPoint> {
         // retired is not armed again: the wallet offers the coin for a new
         // payment, and of two payments spending it only one can confirm.
         WalletEvent::ChainTruncated { .. } => Vec::new(),
+        // A dismissed payment gives its coins back; a payment taken in again
+        // was observed when its record was made.
+        WalletEvent::DismissalsChanged { .. } => Vec::new(),
     }
 }
 

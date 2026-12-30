@@ -72,7 +72,10 @@ pub(crate) fn event_balance(event: &WalletEvent) -> Option<(&WalletId, &WalletCo
         | WalletEvent::ChainTruncated {
             wallet_id, balance, ..
         } => Some((wallet_id, balance)),
-        WalletEvent::SyncHeightAdvanced { .. } | WalletEvent::ChainLockProcessed { .. } => None,
+        // The event that caused a dismissal carries the balance.
+        WalletEvent::SyncHeightAdvanced { .. }
+        | WalletEvent::ChainLockProcessed { .. }
+        | WalletEvent::DismissalsChanged { .. } => None,
     }
 }
 

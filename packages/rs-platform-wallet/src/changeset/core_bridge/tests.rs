@@ -152,6 +152,7 @@ struct StoreObserved {
     n_asset_locks: usize,
     n_asset_locks_removed: usize,
     n_sweeps: usize,
+    dismissal_changes: Vec<crate::changeset::changeset::DismissalChange>,
     dashpay_payments: Option<PaymentOverlay>,
     dashpay_identity_payments: Option<PaymentOverlay>,
     rejected: bool,
@@ -238,6 +239,9 @@ impl PlatformWalletPersistence for ProbePersister {
                 .map(|a| a.removed.len())
                 .unwrap_or(0),
             n_sweeps: core.map(|c| c.sweeps.len()).unwrap_or(0),
+            dismissal_changes: core
+                .map(|c| c.dismissal_changes.clone())
+                .unwrap_or_default(),
             dashpay_payments: changeset.dashpay_payments_overlay.clone(),
             dashpay_identity_payments: changeset.identities.as_ref().map(|ids| {
                 ids.identities
@@ -2560,4 +2564,199 @@ async fn should_not_store_a_removed_wallets_batch_over_its_successor() {
     assert!(queue.registered(&wallet_id).is_some());
     assert!(backend.committed(&wallet_id).is_empty());
     assert!(!sync_fault.load(Ordering::Relaxed));
+}
+
+fn dismissals(
+    wallet_id: WalletId,
+    changes: Vec<key_wallet::wallet::managed_wallet_info::DismissalChange>,
+) -> WalletEvent {
+    WalletEvent::DismissalsChanged { wallet_id, changes }
+}
+
+fn txid(byte: u8) -> dashcore::Txid {
+    dashcore::Txid::from_byte_array([byte; 32])
+}
+
+fn spawn_probe_adapter(
+    rx: tokio::sync::mpsc::UnboundedReceiver<WalletEvent>,
+    persister: &Arc<ProbePersister>,
+    cancel: &CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(run_wallet_event_adapter(
+        test_manager(),
+        Arc::downgrade(persister),
+        rx,
+        Arc::new(AtomicBool::new(false)),
+        crate::changeset::DurableCursors::default(),
+        cancel.clone(),
+    ))
+}
+
+async fn next_store(
+    obs_rx: &mut tokio::sync::mpsc::UnboundedReceiver<StoreObserved>,
+) -> StoreObserved {
+    tokio::time::timeout(std::time::Duration::from_secs(5), obs_rx.recv())
+        .await
+        .expect("a store arrives")
+        .expect("the probe is open")
+}
+
+/// A sweep's dismissals are the last event a full batch can fold, and
+/// the sweep they come with is not sent yet: the round waits for it, so
+/// both are stored in one write.
+#[tokio::test]
+async fn a_sweeps_dismissals_wait_for_the_sweep_past_the_batch_limit() {
+    use crate::changeset::changeset::DismissalChange as Stored;
+    use key_wallet::wallet::managed_wallet_info::DismissalChange as Kw;
+    let wallet_id = [0xD1u8; 32];
+    let (tx, rx) = unbounded_channel::<WalletEvent>();
+    let (obs_tx, mut obs_rx) = unbounded_channel();
+    let persister = Arc::new(ProbePersister::new(obs_tx));
+    for height in 1..ADAPTER_STORE_BATCH_LIMIT as u32 {
+        tx.send(block_processed_event(wallet_id, height)).unwrap();
+    }
+    tx.send(dismissals(wallet_id, vec![Kw::Dismissed(txid(0x51))]))
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let handle = spawn_probe_adapter(rx, &persister, &cancel);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    tx.send(swept_event(wallet_id, 0x51, 0x52)).unwrap();
+    let round = next_store(&mut obs_rx).await;
+    assert_eq!(round.dismissal_changes, vec![Stored::Dismissed(txid(0x51))]);
+    assert_eq!(round.n_sweeps, 1, "the dismissal is stored with its sweep");
+    cancel.cancel();
+    drop(tx);
+    handle.await.unwrap();
+}
+
+/// An abandon's dismissals come alone, and are stored without waiting
+/// for another event.
+#[tokio::test]
+async fn an_abandons_dismissals_are_stored_without_waiting() {
+    use crate::changeset::changeset::DismissalChange as Stored;
+    use key_wallet::wallet::managed_wallet_info::DismissalChange as Kw;
+    let wallet_id = [0xD2u8; 32];
+    let (tx, rx) = unbounded_channel::<WalletEvent>();
+    let (obs_tx, mut obs_rx) = unbounded_channel();
+    let persister = Arc::new(ProbePersister::new(obs_tx));
+    let cancel = CancellationToken::new();
+    let handle = spawn_probe_adapter(rx, &persister, &cancel);
+    tx.send(dismissals(
+        wallet_id,
+        vec![Kw::Abandoned(txid(0x61)), Kw::Forgotten(txid(0x62))],
+    ))
+    .unwrap();
+    let round = next_store(&mut obs_rx).await;
+    assert_eq!(
+        round.dismissal_changes,
+        vec![Stored::Abandoned(txid(0x61)), Stored::Forgotten(txid(0x62))]
+    );
+    cancel.cancel();
+    drop(tx);
+    handle.await.unwrap();
+}
+
+/// A rescan cannot bring an abandon back, so the dismissals of a round
+/// the store rejected go ahead of the wallet's next round, also a
+/// watermark-only one, and are dropped once a store accepts them.
+#[tokio::test]
+async fn a_rejected_rounds_dismissals_go_ahead_of_the_next_round() {
+    use crate::changeset::changeset::DismissalChange as Stored;
+    use key_wallet::wallet::managed_wallet_info::DismissalChange as Kw;
+    let wallet_id = [0xD3u8; 32];
+    let (tx, rx) = unbounded_channel::<WalletEvent>();
+    let (obs_tx, mut obs_rx) = unbounded_channel();
+    let persister = Arc::new(ProbePersister::new(obs_tx));
+    persister.fail_next(wallet_id);
+    let cancel = CancellationToken::new();
+    let handle = spawn_probe_adapter(rx, &persister, &cancel);
+    tx.send(dismissals(wallet_id, vec![Kw::Abandoned(txid(0x71))]))
+        .unwrap();
+    let rejected = next_store(&mut obs_rx).await;
+    assert!(rejected.rejected);
+    tx.send(sync_height_event(wallet_id, 300)).unwrap();
+    let retried = next_store(&mut obs_rx).await;
+    assert!(!retried.rejected);
+    assert_eq!(
+        retried.dismissal_changes,
+        vec![Stored::Abandoned(txid(0x71))]
+    );
+    tx.send(dismissals(wallet_id, vec![Kw::Abandoned(txid(0x72))]))
+        .unwrap();
+    let next = next_store(&mut obs_rx).await;
+    assert_eq!(next.dismissal_changes, vec![Stored::Abandoned(txid(0x72))]);
+    cancel.cancel();
+    drop(tx);
+    handle.await.unwrap();
+}
+
+/// A store that panics unwinds past the wallets after it in the batch;
+/// their dismissals go ahead of their next round.
+#[tokio::test]
+async fn a_panic_keeps_the_dismissals_of_the_wallets_after_it() {
+    use crate::changeset::changeset::DismissalChange as Stored;
+    use key_wallet::wallet::managed_wallet_info::DismissalChange as Kw;
+    let (first, second) = ([0xD5u8; 32], [0xD6u8; 32]);
+    let (tx, rx) = unbounded_channel::<WalletEvent>();
+    let (obs_tx, mut obs_rx) = unbounded_channel();
+    let persister = Arc::new(ProbePersister::new(obs_tx));
+    persister.panic_next(first);
+    tx.send(dismissals(first, vec![Kw::Abandoned(txid(0x91))]))
+        .unwrap();
+    tx.send(dismissals(second, vec![Kw::Abandoned(txid(0x92))]))
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let handle = spawn_probe_adapter(rx, &persister, &cancel);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !persister.panic_once.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the first wallet's store panics");
+    tx.send(dismissals(second, vec![Kw::Abandoned(txid(0x93))]))
+        .unwrap();
+    let next = next_store(&mut obs_rx).await;
+    assert_eq!(next.wallet_id, second);
+    assert_eq!(
+        next.dismissal_changes,
+        vec![Stored::Abandoned(txid(0x92)), Stored::Abandoned(txid(0x93))]
+    );
+    cancel.cancel();
+    drop(tx);
+    handle.await.unwrap();
+}
+
+/// A round whose store panicked has an unknown fate; its dismissals go
+/// ahead of the wallet's next round, in order.
+#[tokio::test]
+async fn a_panicked_rounds_dismissals_go_ahead_of_the_next_round() {
+    use crate::changeset::changeset::DismissalChange as Stored;
+    use key_wallet::wallet::managed_wallet_info::DismissalChange as Kw;
+    let wallet_id = [0xD4u8; 32];
+    let (tx, rx) = unbounded_channel::<WalletEvent>();
+    let (obs_tx, mut obs_rx) = unbounded_channel();
+    let persister = Arc::new(ProbePersister::new(obs_tx));
+    persister.panic_next(wallet_id);
+    let cancel = CancellationToken::new();
+    let handle = spawn_probe_adapter(rx, &persister, &cancel);
+    tx.send(dismissals(wallet_id, vec![Kw::Abandoned(txid(0x81))]))
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !persister.panic_once.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the store panics");
+    tx.send(dismissals(wallet_id, vec![Kw::Abandoned(txid(0x82))]))
+        .unwrap();
+    let next = next_store(&mut obs_rx).await;
+    assert_eq!(
+        next.dismissal_changes,
+        vec![Stored::Abandoned(txid(0x81)), Stored::Abandoned(txid(0x82))]
+    );
+    cancel.cancel();
+    drop(tx);
+    handle.await.unwrap();
 }

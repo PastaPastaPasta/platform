@@ -39,6 +39,7 @@ mod sqlite_dashpay_overlay_contract;
 mod sqlite_delete_cross_process_exclusion;
 mod sqlite_delete_wallet;
 mod sqlite_deleted_wallet_residue;
+mod sqlite_dismissed_txids;
 mod sqlite_error_classification;
 mod sqlite_fk_changeset_ordering;
 mod sqlite_foreign_db_rejection;

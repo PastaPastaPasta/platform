@@ -21,7 +21,7 @@ use crate::sqlite::error::WalletStorageError;
 use crate::sqlite::load_ctx::{LoadCtx, LoadSite};
 use crate::sqlite::schema::blob::impl_persistable_blob;
 use crate::sqlite::schema::core_pool::{self, owning_account_for_script, OwningAccount};
-use crate::sqlite::schema::{asset_locks, blob, core_history};
+use crate::sqlite::schema::{asset_locks, blob, core_dismissed_txids, core_history};
 
 // PUBLIC material only: core-chain state reaching `record_blob` /
 // `islock_blob` (transaction records + InstantLocks are public chain data).
@@ -274,6 +274,9 @@ pub fn apply(
             chainlock_height,
         )?;
     }
+    // Before the sweeps, which return early when there are none: a
+    // dismissal is written in the same transaction as the removal it records.
+    core_dismissed_txids::apply(tx, wallet_id, &cs.dismissal_changes)?;
     // Sweeps run last so a winner arriving in this very changeset has its
     // own rows committed before the removal below touches the coins it took,
     // and batch by batch in order: each sweep is only true of the wallet it
@@ -1367,6 +1370,8 @@ pub fn load_state(
             }
         }
     }
+
+    (cs.dismissed_txids, cs.abandoned_txids) = core_dismissed_txids::load(conn, wallet_id)?;
 
     Ok((cs, utxo_accounts))
 }
