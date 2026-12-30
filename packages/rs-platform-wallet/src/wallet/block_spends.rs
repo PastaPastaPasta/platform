@@ -39,7 +39,8 @@ impl BlockSpendCapture {
         self.unconfirmed_inputs = None;
     }
 
-    /// The one way in, so that no spend misses the replay after a truncation.
+    /// The one way in, so that no spend misses the replay after a truncation. A spend is queued
+    /// once: a ChainLock's sweep finds one again that its block's own pass captured.
     fn capture(
         &mut self,
         outpoints: impl IntoIterator<Item = OutPoint>,
@@ -50,17 +51,22 @@ impl BlockSpendCapture {
             .pending
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner);
-        let start = pending.queued.len();
-        pending
-            .queued
-            .extend(outpoints.into_iter().map(|outpoint| BlockSpend {
+        for outpoint in outpoints {
+            let spend = BlockSpend {
                 outpoint,
                 height: block.height(),
                 block_hash: block.block_hash(),
                 spender_txid,
-            }));
-        if let Some(after) = pending.after_truncations.back_mut() {
-            after.extend_from_slice(&pending.queued[start..]);
+            };
+            let lists = [
+                Some(&mut pending.queued),
+                pending.after_truncations.back_mut(),
+            ];
+            for list in lists.into_iter().flatten() {
+                if !list.contains(&spend) {
+                    list.push(spend);
+                }
+            }
         }
     }
 
