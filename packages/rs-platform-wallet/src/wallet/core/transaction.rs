@@ -466,7 +466,8 @@ impl<B: TransactionBroadcaster + ?Sized> CoreWallet<B> {
 
     /// [`finalize_transaction`](Self::finalize_transaction) for a host that picked every coin
     /// itself: only the inputs seeded on `builder` are spent, and one that is neither confirmed nor
-    /// InstantSend-locked is not refused. The host answers for that choice: such a coin is gone if
+    /// InstantSend-locked is not refused, on a builder the host made itself:
+    /// [`core_transaction_builder`] asks for final coins. The host answers for that choice: such a coin is gone if
     /// the transaction that pays it never confirms, and spending it rules out an InstantSend lock
     /// until it is final.
     pub async fn finalize_transaction_with_chosen_inputs<S: TransactionSigner + ?Sized + Sync>(

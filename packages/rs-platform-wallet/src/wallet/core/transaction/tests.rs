@@ -1200,13 +1200,16 @@ async fn should_spend_a_chosen_coin_that_is_not_final() {
     let (core, signer) = core_with_coins(&[900_000, 600_000]).await;
     let chosen = set_coin_finality(&core, 900_000, false, false).await;
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case under test is a builder the wallet did not create"
+    )]
+    let builder = TransactionBuilder::new()
+        .set_fee_rate(core_fee_rate())
+        .add_output(&DashAddress::dummy(Network::Testnet, 110), 500_000)
+        .add_inputs([chosen.clone()]);
     let finalized = core
-        .finalize_transaction_with_chosen_inputs(
-            payment(108, 500_000).add_inputs([chosen.clone()]),
-            &BIP44,
-            0,
-            &signer,
-        )
+        .finalize_transaction_with_chosen_inputs(builder, &BIP44, 0, &signer)
         .await
         .unwrap();
     let inputs: Vec<_> = (finalized.transaction().input.iter())
