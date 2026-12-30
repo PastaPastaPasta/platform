@@ -1350,6 +1350,11 @@ pub fn load_state(
             let txid = dashcore::Txid::from_slice(&txid_bytes)?;
             let islock: dashcore::ephemerealdata::instant_lock::InstantLock =
                 blob::decode(&blob_bytes)?;
+            // A lock vouches for the transaction it names and no other.
+            if islock.txid != txid {
+                tracing::warn!(%txid, named = %islock.txid, "a stored InstantSend lock names another transaction; ignored");
+                continue;
+            }
             cs.instant_locks_for_non_final_records.insert(txid, islock);
         }
     }

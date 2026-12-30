@@ -131,6 +131,21 @@ fn should_read_a_record_as_locked_with_its_lock_stored_in_either_order() {
     }
 }
 
+#[test]
+fn should_not_trust_a_stored_lock_naming_another_transaction() {
+    let w = [0xC4u8; 32];
+    let mut conn = wallet_db(&w);
+    let record = spend(&[coin(0x06)], TransactionContext::Mempool);
+    store(&mut conn, &w, &round(vec![record.clone()], vec![]));
+    let other = InstantLock {
+        txid: Txid::from_byte_array([0x07; 32]),
+        ..lock_of(&record)
+    };
+    plant_lock_row(&conn, &w, &record.txid, &other);
+
+    assert_eq!(finality(&mut conn, &w, &record), mempool_finality());
+}
+
 /// A mined record stands on its block, lock row or not.
 #[test]
 fn should_read_a_mined_record_on_its_block_whatever_its_lock_row() {
