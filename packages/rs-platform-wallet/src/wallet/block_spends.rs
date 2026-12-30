@@ -160,22 +160,33 @@ impl PlatformWalletInfo {
         result: &TransactionCheckResult,
     ) {
         let txid = tx.txid();
+        let recorded = result
+            .new_records
+            .iter()
+            .chain(&result.updated_records)
+            .filter(|record| record.txid == txid)
+            .flat_map(|record| &record.input_details)
+            .filter_map(|detail| tx.input.get(detail.index as usize))
+            .map(|input| input.previous_output);
+        let tracked = tracked.into_iter().chain(recorded).collect();
+        self.capture_swept_block_spends(tx, block, tracked, &result.swept_transactions);
+    }
+
+    /// Queue a block spend of each of the `tracked` inputs of `tx`, and of every input when it beat
+    /// the wallet's transactions `swept`. An output of a beaten transaction is nobody's coin.
+    pub(super) fn capture_swept_block_spends(
+        &mut self,
+        tx: &Transaction,
+        block: &BlockInfo,
+        tracked: Vec<OutPoint>,
+        swept: &[Txid],
+    ) {
         let mut spent = BTreeSet::from_iter(tracked);
-        if !result.swept_transactions.is_empty() {
+        if !swept.is_empty() {
             spent.extend(tx.input.iter().map(|input| input.previous_output));
         }
-        spent.extend(
-            result
-                .new_records
-                .iter()
-                .chain(&result.updated_records)
-                .filter(|record| record.txid == txid)
-                .flat_map(|record| &record.input_details)
-                .filter_map(|detail| tx.input.get(detail.index as usize))
-                .map(|input| input.previous_output),
-        );
-        spent.retain(|outpoint| !result.swept_transactions.contains(&outpoint.txid));
-        self.block_spends.capture(spent, block, txid);
+        spent.retain(|outpoint| !swept.contains(&outpoint.txid));
+        self.block_spends.capture(spent, block, tx.txid());
     }
 
     /// The outpoints the wallet's unconfirmed records spend, InstantSend-locked ones included.

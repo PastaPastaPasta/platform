@@ -268,12 +268,27 @@ impl WalletInfoInterface for PlatformWalletInfo {
         self.core_wallet.unconfirmed_spent_outpoints()
     }
 
+    /// Forwarded, and a mined `tx` that beats this wallet's records is captured as a block spend of
+    /// each input it takes, in `tx`'s own block. The manager calls this for a wallet the block was
+    /// not fetched for, and when a ChainLock settles a conflict; neither records `tx`, so nothing
+    /// else would keep the coin spent. A context that names no block captures nothing.
     fn sweep_conflicts_only(
         &mut self,
         tx: &Transaction,
         context: &TransactionContext,
     ) -> WalletConflictSweep {
-        self.core_wallet.sweep_conflicts_only(tx, context)
+        let block = context.block_info().filter(|_| !tx.is_coin_base()).copied();
+        let tracked = block.map(|block| {
+            // Read again: a record can be newer than the block a ChainLock settles.
+            self.block_spends.forget_unconfirmed_inputs();
+            self.tracked_inputs(tx, &block)
+        });
+        let sweep = self.core_wallet.sweep_conflicts_only(tx, context);
+        if let (Some(block), Some(tracked)) = (block, tracked) {
+            self.block_spends.forget_unconfirmed_inputs();
+            self.capture_swept_block_spends(tx, &block, tracked, &sweep.txids);
+        }
+        sweep
     }
 
     fn last_applied_chain_lock(&self) -> Option<&ChainLock> {
