@@ -1040,20 +1040,24 @@ fn apply_sweep(
     Ok(())
 }
 
+/// A delivery never clears a spent mark: the wallet can hand over a coin whose spend it forgot, and
+/// a release or a fork is what gives a coin back. The one mark it clears is that of a coin held for
+/// a transaction the store has no record of (`spent_in_txid`), where the wallet's word is the later
+/// one. A new row is spent when a stored transaction spends the coin.
 const UPSERT_UTXO_SQL: &str = "INSERT INTO core_utxos \
         (wallet_id, outpoint, value, script, spent) \
-     VALUES (?1, ?2, ?3, ?4, ?5) \
+     VALUES (?1, ?2, ?3, ?4, ?5 OR EXISTS (SELECT 1 FROM core_transaction_inputs i \
+        WHERE i.wallet_id = ?1 AND i.outpoint = ?2)) \
      ON CONFLICT(wallet_id, outpoint) DO UPDATE SET \
         value = excluded.value, \
         script = excluded.script, \
         is_sweep_placeholder = 0, \
         winner_mined_height = NULL, \
-        spent = CASE WHEN core_utxos.is_sweep_placeholder = 1 AND core_utxos.spent \
-            THEN 1 ELSE excluded.spent END, \
+        spent = ?5 OR core_utxos.spent AND (core_utxos.is_sweep_placeholder = 1 \
+            OR core_utxos.spent_in_txid IS NULL OR excluded.spent), \
         spent_in_txid = CASE \
-            WHEN core_utxos.is_sweep_placeholder = 1 AND core_utxos.spent THEN core_utxos.spent_in_txid \
-            WHEN excluded.spent THEN core_utxos.spent_in_txid \
-            ELSE NULL END";
+            WHEN ?5 OR core_utxos.is_sweep_placeholder = 1 OR excluded.spent \
+            THEN core_utxos.spent_in_txid ELSE NULL END";
 
 /// Upsert one `core_utxos` row; `spent` marks spent-only synthetic rows.
 ///
@@ -3337,4 +3341,5 @@ mod tests {
     }
 
     mod block_spends;
+    mod coin_delivery;
 }

@@ -1548,8 +1548,9 @@ pub(crate) mod tracing_capture {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod block_rescan {
+/// Wallets, transactions and block deliveries for the tests of coins past an address pool's gap,
+/// here and in `platform-wallet-storage`.
+pub mod block_rescan {
     use std::collections::{BTreeSet, HashSet};
     use std::sync::Arc;
 
@@ -1559,6 +1560,7 @@ pub(crate) mod block_rescan {
     use key_wallet::managed_account::address_pool::{AddressPool, AddressPoolType};
     use key_wallet::managed_account::managed_account_trait::ManagedAccountTrait;
     use key_wallet::wallet::initialization::WalletAccountCreationOptions;
+    use key_wallet::wallet::managed_wallet_info::wallet_info_interface::WalletInfoInterface;
     use key_wallet::wallet::ManagedWalletInfo;
     use key_wallet::Wallet;
     use key_wallet_manager::{WalletEvent, WalletInterface, WalletManager};
@@ -1567,19 +1569,19 @@ pub(crate) mod block_rescan {
 
     use crate::wallet::platform_wallet::{PlatformWalletInfo, WalletId};
 
-    pub(crate) fn new_wallet() -> Wallet {
+    pub fn new_wallet() -> Wallet {
         Wallet::new_random(Network::Testnet, WalletAccountCreationOptions::Default)
             .expect("a random wallet")
     }
 
-    pub(crate) fn wallet_manager_with_events(
+    pub fn wallet_manager_with_events(
         wallet: Wallet,
     ) -> (
         Arc<RwLock<WalletManager<PlatformWalletInfo>>>,
         WalletId,
         UnboundedReceiver<WalletEvent>,
     ) {
-        let info = PlatformWalletInfo::fixture(ManagedWalletInfo::from_wallet(&wallet, 0));
+        let info = PlatformWalletInfo::from_wallet(&wallet, 0);
         let mut manager = WalletManager::<PlatformWalletInfo>::new(Network::Testnet);
         let wallet_id = manager.insert_wallet(wallet, info).expect("insert wallet");
         let receiver = manager
@@ -1588,15 +1590,11 @@ pub(crate) mod block_rescan {
         (Arc::new(RwLock::new(manager)), wallet_id, receiver)
     }
 
-    pub(crate) fn external_gap_limit(wallet: &Wallet, account: AccountType) -> u32 {
+    pub fn external_gap_limit(wallet: &Wallet, account: AccountType) -> u32 {
         external_pool(wallet, account).gap_limit()
     }
 
-    pub(crate) fn external_addresses(
-        wallet: &Wallet,
-        account: AccountType,
-        count: u32,
-    ) -> Vec<Address> {
+    pub fn external_addresses(wallet: &Wallet, account: AccountType, count: u32) -> Vec<Address> {
         let mut pool = external_pool(wallet, account);
         let have = pool.highest_generated().map_or(0, |highest| highest + 1);
         pool.generate_addresses(
@@ -1622,11 +1620,7 @@ pub(crate) mod block_rescan {
             .clone()
     }
 
-    pub(crate) fn transaction_paying(
-        addresses: &[Address],
-        value: u64,
-        input_vout: u32,
-    ) -> Transaction {
+    pub fn transaction_paying(addresses: &[Address], value: u64, input_vout: u32) -> Transaction {
         transaction_spending(
             OutPoint {
                 txid: Txid::from_byte_array([0xF0; 32]),
@@ -1637,11 +1631,7 @@ pub(crate) mod block_rescan {
         )
     }
 
-    pub(crate) fn transaction_spending(
-        input: OutPoint,
-        addresses: &[Address],
-        value: u64,
-    ) -> Transaction {
+    pub fn transaction_spending(input: OutPoint, addresses: &[Address], value: u64) -> Transaction {
         Transaction {
             version: 2,
             lock_time: 0,
@@ -1662,7 +1652,7 @@ pub(crate) mod block_rescan {
         }
     }
 
-    pub(crate) async fn process_block_once(
+    pub async fn process_block_once(
         manager: &RwLock<WalletManager<PlatformWalletInfo>>,
         wallet_id: WalletId,
         block: &Block,
@@ -1683,7 +1673,7 @@ pub(crate) mod block_rescan {
             .unwrap_or_default()
     }
 
-    pub(crate) async fn process_block_with_rescans(
+    pub async fn process_block_with_rescans(
         manager: &RwLock<WalletManager<PlatformWalletInfo>>,
         wallet_id: WalletId,
         block: &Block,
@@ -1704,7 +1694,7 @@ pub(crate) mod block_rescan {
         }
     }
 
-    pub(crate) async fn see_in_mempool(
+    pub async fn see_in_mempool(
         manager: &RwLock<WalletManager<PlatformWalletInfo>>,
         transaction: &Transaction,
     ) {

@@ -2336,14 +2336,19 @@ fn a_co_swept_parent_with_no_row_still_has_its_output_removed() {
     {
         let mut conn = persister.lock_conn_for_test();
         derive_address(&conn, &w, 0, &addr);
-        let tx = conn.transaction().unwrap();
-        let cs = CoreChangeSet {
-            records: vec![child_txid_record.clone()],
+        let funded = CoreChangeSet {
             new_utxos: vec![make_utxo(&addr, parent_txid, 0, 5_000)],
             ..Default::default()
         };
-        core_state::apply(&tx, &w, &cs).unwrap();
-        tx.commit().unwrap();
+        let spent = CoreChangeSet {
+            records: vec![child_txid_record.clone()],
+            ..Default::default()
+        };
+        for cs in [funded, spent] {
+            let tx = conn.transaction().unwrap();
+            core_state::apply(&tx, &w, &cs).unwrap();
+            tx.commit().unwrap();
+        }
     }
     {
         let conn = persister.lock_conn_for_test();
