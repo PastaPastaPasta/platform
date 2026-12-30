@@ -287,4 +287,26 @@ mod activity_changeset_tests {
             .activity_entries
             .contains_key(&SubwalletId::new(wallet_b, 0)));
     }
+
+    #[test]
+    fn retain_subwallets_drops_every_field_of_the_others() {
+        let kept = SubwalletId::new([0x01; 32], 0);
+        let dropped = SubwalletId::new([0x01; 32], 1);
+        let mut cs = ShieldedChangeSet::default();
+        for id in [kept, dropped] {
+            cs.notes_saved.insert(id, Vec::new());
+            cs.nullifiers_spent.insert(id, vec![[0x0a; 32]]);
+            cs.outgoing_notes.insert(id, Vec::new());
+            cs.synced_indices.insert(id, 7);
+            cs.record_activity_entry(id, entry(1, ShieldedActivityStatus::Confirmed));
+            cs.record_viewing_key(id, [0x0b; 96]);
+        }
+        cs.retain_subwallets(|id| *id == kept);
+        assert_eq!(cs.notes_saved.keys().collect::<Vec<_>>(), [&kept]);
+        assert_eq!(cs.nullifiers_spent.keys().collect::<Vec<_>>(), [&kept]);
+        assert_eq!(cs.outgoing_notes.keys().collect::<Vec<_>>(), [&kept]);
+        assert_eq!(cs.synced_indices.keys().collect::<Vec<_>>(), [&kept]);
+        assert_eq!(cs.activity_entries.keys().collect::<Vec<_>>(), [&kept]);
+        assert_eq!(cs.viewing_keys.keys().collect::<Vec<_>>(), [&kept]);
+    }
 }

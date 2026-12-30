@@ -2390,3 +2390,9 @@ mod no_change_asset_lock_block_projection_tests;
 
 #[cfg(test)]
 mod block_rescan_credit_tests;
+
+#[cfg(test)]
+mod block_rescan_delivery_tests;
+
+#[cfg(test)]
+mod instant_lock_storage_tests;

@@ -182,3 +182,36 @@ fn merge_drops_older_verdict_for_an_outpoint_the_newer_changeset_credits() {
     older.merge(newer);
     assert!(older.utxo_credit_verdicts.is_empty());
 }
+
+/// A coin the newer changeset credits drops the verdict of its own outpoint only.
+#[test]
+fn merge_keeps_older_verdicts_of_outpoints_the_newer_changeset_does_not_credit() {
+    let mut older = CoreChangeSet::default();
+    older
+        .utxo_credit_verdicts
+        .insert(outpoint(1), UtxoCreditVerdict::Doomed);
+    older
+        .utxo_credit_verdicts
+        .insert(outpoint(2), UtxoCreditVerdict::Uncredited);
+    let script = dashcore::ScriptBuf::new_p2pkh(&dashcore::PubkeyHash::from_byte_array([7u8; 20]));
+    let address = dashcore::Address::from_script(&script, dashcore::Network::Testnet).unwrap();
+    let mut newer = CoreChangeSet::default();
+    newer.new_utxos.push(key_wallet::Utxo::new(
+        outpoint(1),
+        dashcore::TxOut {
+            value: 1,
+            script_pubkey: script,
+        },
+        address,
+        100,
+        false,
+    ));
+
+    older.merge(newer);
+
+    assert_eq!(
+        older.utxo_credit_verdicts.keys().collect::<Vec<_>>(),
+        vec![&outpoint(2)]
+    );
+    assert_eq!(older.new_utxos.len(), 1);
+}

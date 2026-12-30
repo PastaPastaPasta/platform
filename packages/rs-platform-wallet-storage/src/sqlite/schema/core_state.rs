@@ -3342,4 +3342,5 @@ mod tests {
 
     mod block_spends;
     mod coin_delivery;
+    mod instant_locks;
 }
