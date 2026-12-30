@@ -1196,6 +1196,27 @@ async fn should_report_awaiting_finality_for_a_seeded_coin_that_is_not_final() {
 }
 
 #[tokio::test]
+async fn should_spend_a_chosen_coin_that_is_not_final() {
+    let (core, signer) = core_with_coins(&[900_000, 600_000]).await;
+    let chosen = set_coin_finality(&core, 900_000, false, false).await;
+
+    let finalized = core
+        .finalize_transaction_with_chosen_inputs(
+            payment(108, 500_000).add_inputs([chosen.clone()]),
+            &BIP44,
+            0,
+            &signer,
+        )
+        .await
+        .unwrap();
+    let inputs: Vec<_> = (finalized.transaction().input.iter())
+        .map(|input| input.previous_output)
+        .collect();
+    assert_eq!(inputs, [chosen.outpoint]);
+    core.abandon_transaction(&finalized).await;
+}
+
+#[tokio::test]
 async fn should_refuse_a_seeded_coin_that_lost_its_finality_after_seeding() {
     let (core, signer) = core_with_coins(&[900_000, 600_000]).await;
     let seeded = set_coin_finality(&core, 900_000, true, false).await;

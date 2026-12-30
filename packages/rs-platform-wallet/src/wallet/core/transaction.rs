@@ -453,6 +453,42 @@ impl<B: TransactionBroadcaster + ?Sized> CoreWallet<B> {
         signer: &S,
         reservation_only: bool,
     ) -> WalletResult<SignedCoreTransaction> {
+        self.finalize_with(
+            builder,
+            sources,
+            source_index,
+            signer,
+            reservation_only,
+            true,
+        )
+        .await
+    }
+
+    /// [`finalize_transaction`](Self::finalize_transaction) for a host that picked every coin
+    /// itself: only the inputs seeded on `builder` are spent, and one that is neither confirmed nor
+    /// InstantSend-locked is not refused. The host answers for that choice: such a coin is gone if
+    /// the transaction that pays it never confirms, and spending it rules out an InstantSend lock
+    /// until it is final.
+    pub async fn finalize_transaction_with_chosen_inputs<S: TransactionSigner + ?Sized + Sync>(
+        &self,
+        builder: TransactionBuilder,
+        sources: &[AccountTypePreference],
+        source_index: u32,
+        signer: &S,
+    ) -> WalletResult<SignedCoreTransaction> {
+        self.finalize_with(builder, sources, source_index, signer, true, false)
+            .await
+    }
+
+    async fn finalize_with<S: TransactionSigner + ?Sized + Sync>(
+        &self,
+        builder: TransactionBuilder,
+        sources: &[AccountTypePreference],
+        source_index: u32,
+        signer: &S,
+        reservation_only: bool,
+        final_only: bool,
+    ) -> WalletResult<SignedCoreTransaction> {
         let primary = *sources.first().ok_or_else(|| {
             PlatformWalletError::TransactionBuild("no funding sources named".into())
         })?;
@@ -475,7 +511,10 @@ impl<B: TransactionBroadcaster + ?Sized> CoreWallet<B> {
 
             let height = info.core_wallet.last_processed_height();
 
-            let mut builder = builder.set_current_height(height).require_final_inputs();
+            let mut builder = builder.set_current_height(height);
+            if final_only {
+                builder = builder.require_final_inputs();
+            }
             // Accounts that took on this build's reservation bookkeeping, in
             // funding order — i.e. the ones a failure path must release. Under
             // `reservation_only` nothing is offered to selection at all; without
@@ -587,7 +626,7 @@ impl<B: TransactionBroadcaster + ?Sized> CoreWallet<B> {
                 .filter(|utxo| !is_final(utxo))
                 .map(|utxo| utxo.value())
                 .sum();
-            if waiting > 0 {
+            if final_only && waiting > 0 {
                 release_all!(offered_accounts, info.core_wallet.accounts, &unsigned);
                 return Err(PlatformWalletError::CoreFundsAwaitingFinality { waiting });
             }
