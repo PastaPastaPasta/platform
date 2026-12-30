@@ -5,7 +5,9 @@ use std::collections::HashSet;
 
 use dash_sdk::dapi_grpc::platform::v0::GetMostRecentShieldedAnchorRequest;
 use dash_sdk::platform::Query;
-use dash_sdk::query_types::{MostRecentShieldedAnchor, NoParamQuery, ShieldedNotesCount};
+use dash_sdk::query_types::{
+    MostRecentShieldedAnchor, NoParamQuery, ShieldedAnchors, ShieldedNotesCount,
+};
 use dash_sdk::Sdk;
 use tokio_util::sync::CancellationToken;
 
@@ -282,4 +284,51 @@ async fn should_not_count_a_pass_stopped_during_the_check_as_caught_up() {
 
     pass(&coordinator, false).await;
     assert!(is_restart_due(&coordinator).await);
+}
+
+/// A pass over a tree that differs from the chain's is no evidence for a host's held spends, nor is
+/// any later one until a rebuilt tree matches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn should_complete_no_pass_over_a_tree_found_wrong_until_one_matches() {
+    let (sdk, coordinator, _, root) = scanned_wallet().await;
+    let mut chain = (*sdk).clone();
+    chain
+        .mock()
+        .expect_fetch(NoParamQuery {}, Some(ShieldedAnchors(Vec::new())))
+        .await
+        .unwrap();
+    coordinator.set_pass_evidence_wanted(true);
+    let evidence = || async {
+        let summary = coordinator.sync(true, &CancellationToken::new()).await;
+        assert_eq!(summary.success_count(), 1, "{summary:?}");
+        let pass = summary.evidence.map(|evidence| evidence.heights().0);
+        assert_eq!(coordinator.last_completed_pass(), pass);
+        pass
+    };
+    assert!(
+        evidence().await.is_some(),
+        "a check the chain does not answer"
+    );
+
+    chain_reports(&sdk, POOL_SIZE, OTHER_ROOT).await;
+    assert!(evidence().await.is_none(), "found wrong");
+    assert!(is_restart_due(&coordinator).await);
+    for _ in 0..2 {
+        assert!(evidence().await.is_none(), "rebuilt, and still wrong");
+        assert!(!is_restart_due(&coordinator).await);
+    }
+
+    assert!(
+        chain
+            .mock()
+            .remove_fetch_expectation::<MostRecentShieldedAnchor, _>(NoParamQuery {})
+            .await
+    );
+    chain
+        .mock()
+        .expect_fetch(NoParamQuery {}, Some(MostRecentShieldedAnchor(root)))
+        .await
+        .unwrap();
+    coordinator.restart_scan().await.unwrap();
+    assert!(evidence().await.is_some(), "rebuilt, and matches");
 }

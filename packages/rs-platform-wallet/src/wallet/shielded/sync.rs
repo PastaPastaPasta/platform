@@ -161,8 +161,8 @@ impl MultiSyncNotesResult {
 #[derive(Debug, Default)]
 pub(crate) struct StoreEpoch(std::sync::Mutex<Generations>);
 
-#[derive(Debug, Default, Clone)]
-struct Generations {
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct Generations {
     tree: u64,
     wallets: BTreeMap<WalletId, u64>,
     purges: BTreeMap<SubwalletId, u64>,
@@ -204,6 +204,11 @@ impl StoreEpoch {
             epoch: self,
             observed: self.lock().clone(),
         }
+    }
+
+    /// Whether nothing was restored, purged or rewound since `observed` was taken.
+    pub(super) fn is_at(&self, observed: &Generations) -> bool {
+        *self.lock() == *observed
     }
 
     pub(crate) fn bump_wallet<S: ShieldedStore>(
@@ -276,6 +281,15 @@ impl EpochWatch<'_> {
 
     pub(super) fn state_kept(&self, id: &SubwalletId) -> bool {
         self.tree_kept() && self.not_purged(id)
+    }
+
+    /// Whether nothing was restored, purged or rewound, for any wallet, since the watch was taken.
+    pub(super) fn unchanged(&self) -> bool {
+        self.epoch.is_at(&self.observed)
+    }
+
+    pub(super) fn into_observed(self) -> Generations {
+        self.observed
     }
 
     /// Which tree the watch observed. It changes whenever the tree is emptied.

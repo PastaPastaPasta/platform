@@ -39,6 +39,13 @@ pub(super) enum Verdict {
     Unknown,
 }
 
+impl TreeCheckState {
+    /// Whether a check found the tree wrong and none has matched since.
+    pub(super) fn is_in_doubt(&self) -> bool {
+        self.rebuild != Rebuild::NotAsked
+    }
+}
+
 impl NetworkShieldedCoordinator {
     /// Compare the credit pool's local tree with the chain, and mark a restart due when it is
     /// wrong: the next pass then rebuilds the tree ([`Self::restart_scan`]). Returns whether a

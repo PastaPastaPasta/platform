@@ -50,6 +50,8 @@ use grovedb_commitment_tree::{
 };
 use rand::{rngs::OsRng, RngCore};
 
+mod pass_evidence;
+
 fn encrypted_identity_action(keys: &AccountViewingKeys) -> SerializedAction {
     let recipient = keys.default_address;
     let ovk = keys.outgoing_viewing_key.clone();
@@ -4678,7 +4680,11 @@ async fn should_release_a_stranded_spend_only_once_the_scan_covers_the_anchor_se
     };
     let held = (true, true, Some(ShieldedActivityStatus::Pending));
 
-    coordinator.sync(true, &CancellationToken::new()).await;
+    let summary = coordinator.sync(true, &CancellationToken::new()).await;
+    let evidence = summary.evidence.expect("the evidence it released by");
+    for (_, anchor, _, anchor_height) in &spends {
+        assert!(!evidence.proves_pruned(anchor, *anchor_height));
+    }
     {
         let store = coordinator.store().read().await;
         for (nullifier, _, activity, _) in &spends {
@@ -4688,7 +4694,14 @@ async fn should_release_a_stranded_spend_only_once_the_scan_covers_the_anchor_se
 
     sdk.mock()
         .set_response_height_of::<ShieldedEncryptedNotes>(SET_HEIGHT);
-    coordinator.sync(true, &CancellationToken::new()).await;
+    let summary = coordinator.sync(true, &CancellationToken::new()).await;
+    let evidence = summary.evidence.expect("the evidence it released by");
+    assert_eq!(
+        coordinator.last_completed_pass(),
+        Some(evidence.heights().0)
+    );
+    assert!(evidence.proves_pruned(&spends[0].1, spends[0].3));
+    assert!(!evidence.proves_pruned(&spends[1].1, spends[1].3));
     let store = coordinator.store().read().await;
     assert_eq!(
         state(&store, spends[0].0, spends[0].2),
@@ -4911,17 +4924,21 @@ fn should_bound_a_heightless_anchor_s_tree_by_the_notes_spent_on_it() {
     )];
     let floors = heightless_anchor_floors(&store, &stale, &journal);
     assert_eq!(floors, BTreeMap::from([(anchor, 9)]));
-    let evidence = |pool_leaves| HeightlessAnchorEvidence {
-        tree_bound: 6,
+    let evidence = |tree_bound, pool_leaves| HeightlessAnchorEvidence {
+        tree_bound,
         pool_leaves,
         pool_height: 10,
         anchor_floors: floors.clone(),
     };
-    assert!(!evidence(8).recorded_by(&anchor, 10));
-    assert!(evidence(9).recorded_by(&anchor, 10));
-    assert!(!evidence(5).recorded_by(&other, 10));
-    assert!(evidence(6).recorded_by(&other, 10));
-    assert!(!evidence(9).recorded_by(&anchor, 9));
+    assert!(
+        !evidence(6, 9).recorded_by(&anchor, 10),
+        "a floor past the bound shows a reset the bound missed"
+    );
+    assert!(!evidence(9, 8).recorded_by(&anchor, 10));
+    assert!(evidence(9, 9).recorded_by(&anchor, 10));
+    assert!(!evidence(6, 5).recorded_by(&other, 10));
+    assert!(evidence(6, 6).recorded_by(&other, 10));
+    assert!(!evidence(9, 9).recorded_by(&anchor, 9));
 }
 
 #[tokio::test]

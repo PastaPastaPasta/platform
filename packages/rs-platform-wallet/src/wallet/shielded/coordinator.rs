@@ -3,6 +3,7 @@
 use crate::WalletResult;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use sha2::{Digest, Sha256};
@@ -43,7 +44,7 @@ use super::store::{
     StalePendingSpend, SubwalletId,
 };
 
-use super::sync::{EpochWatch, MultiSyncNotesResult, NoteSyncOutcome, StoreEpoch};
+use super::sync::{EpochWatch, Generations, MultiSyncNotesResult, NoteSyncOutcome, StoreEpoch};
 use super::token_pool::{
     sync_token_pools, ShieldedTokenPoolBalance, ShieldedTokenPoolWatch, TokenPoolConnection,
 };
@@ -51,7 +52,10 @@ use super::token_pool_identity_spend::settle_identity_signed_token_spends;
 use super::tree_check::TreeCheckState;
 use super::CAUGHT_UP_COOLDOWN;
 use crate::error::PlatformWalletError;
-use crate::manager::shielded_sync::{ShieldedSyncPassSummary, WalletShieldedOutcome};
+use crate::manager::shielded_sync::{
+    FedHeightlessSpends, HeldNullifierState, HostHeightlessSpend, ShieldedPassEvidence,
+    ShieldedPassId, ShieldedPassNullifiers, ShieldedSyncPassSummary, WalletShieldedOutcome,
+};
 use crate::wallet::identity::network::{dashpay_contract, PendingBatchStore, StoreBatchNonces};
 use crate::wallet::persister::WalletPersister;
 use crate::wallet::platform_wallet::WalletId;
@@ -169,6 +173,20 @@ pub struct NetworkShieldedCoordinator {
     /// The host's dispatch hook, set once by
     /// [`set_shielded_dispatch`](Self::set_shielded_dispatch).
     dispatch: OnceLock<Arc<dyn ShieldedDispatch>>,
+    /// See [`Self::set_pass_evidence_wanted`].
+    pass_evidence_wanted: AtomicBool,
+    /// See [`Self::set_host_heightless_spends`].
+    host_heightless: std::sync::Mutex<Arc<Vec<HostHeightlessSpend>>>,
+    /// Read it through [`Self::completed_pass`], which drops one the store has moved past.
+    completed_pass: std::sync::Mutex<Option<CompletedPass>>,
+}
+
+/// A pass that completed, the subwallets it scanned and the store generations it completed at.
+#[derive(Clone)]
+struct CompletedPass {
+    id: ShieldedPassId,
+    scanned: Arc<BTreeSet<SubwalletId>>,
+    generations: Generations,
 }
 
 fn is_token_pool_spend(kind: &super::activity::ShieldedActivityKind) -> bool {
@@ -384,7 +402,147 @@ impl NetworkShieldedCoordinator {
             #[cfg(test)]
             failing_derivations: std::sync::Mutex::new(BTreeSet::new()),
             dispatch: OnceLock::new(),
+            pass_evidence_wanted: AtomicBool::new(false),
+            host_heightless: std::sync::Mutex::new(Arc::default()),
+            completed_pass: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Have every sync pass read Platform's recorded anchor set before its note scan, even with no
+    /// reservation or journal record of its own to judge, so its summary carries the pass's
+    /// evidence ([`ShieldedSyncPassSummary::evidence`]). For a host holding spends the coordinator
+    /// does not know of; costs one query a pass while set.
+    pub fn set_pass_evidence_wanted(&self, wanted: bool) {
+        self.pass_evidence_wanted.store(wanted, Ordering::Release);
+    }
+
+    fn pass_evidence_wanted(&self) -> bool {
+        self.pass_evidence_wanted.load(Ordering::Acquire)
+    }
+
+    /// The host's held spends whose anchors' heights it does not know, replacing those set before.
+    /// While the host asks for evidence ([`Self::set_pass_evidence_wanted`]), every pass raises
+    /// their anchors' tree floors from the notes it holds, fetches the pool's leaf count for them,
+    /// and reports them as fed ([`ShieldedPassEvidence::proves_heightless_spend_cannot_execute`]).
+    /// Floors only raise the bar, so the coordinator's own releases are never eased by them.
+    ///
+    /// Only spends saved before this build first opened this store may be fed: the store's tree
+    /// bound covers those anchors' trees and no others. A spend this build made always keeps its
+    /// anchor's height.
+    pub fn set_host_heightless_spends(&self, spends: Vec<HostHeightlessSpend>) {
+        *self
+            .host_heightless
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(spends);
+    }
+
+    fn host_heightless_spends(&self) -> Arc<Vec<HostHeightlessSpend>> {
+        if !self.pass_evidence_wanted() {
+            return Arc::default();
+        }
+        Arc::clone(
+            &self
+                .host_heightless
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// The last pass that ran to its end in one go, while nothing about the store it scanned has
+    /// changed but by that scan. `None` from the start of a pass until that pass completes, and
+    /// after:
+    /// - a pass that failed, was cancelled at any point, stopped at a gap or had to start its scan
+    ///   over, or whose changeset a host's persister refused;
+    /// - a restore, a purge, an unregister or a restart of the scan, also one that landed while
+    ///   the pass ran, and a restart that is due;
+    /// - a pass over a commitment tree found to differ from the chain's, until a rebuilt one
+    ///   matches.
+    ///
+    /// A pass skipped as caught up reads nothing and leaves the last completed one standing.
+    pub fn last_completed_pass(&self) -> Option<ShieldedPassId> {
+        self.completed_pass().map(|pass| pass.id)
+    }
+
+    fn completed_pass(&self) -> Option<CompletedPass> {
+        self.completed_pass_mark()
+            .clone()
+            .filter(|pass| self.store_epoch.is_at(&pass.generations))
+    }
+
+    fn completed_pass_mark(&self) -> std::sync::MutexGuard<'_, Option<CompletedPass>> {
+        self.completed_pass
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Marks `id`, which scanned `subwallets`, the last completed pass, unless the store it scanned
+    /// is in doubt. `epoch` is the watch taken before `subwallets` was read.
+    async fn complete_pass(
+        &self,
+        id: ShieldedPassId,
+        epoch: EpochWatch<'_>,
+        subwallets: &[(SubwalletId, AccountViewingKeys)],
+    ) -> bool {
+        let store = self.store.read().await;
+        // Held across the checks: `mark_restart_due` clears it after it stores its mark.
+        let mut completed = self.completed_pass_mark();
+        if !epoch.unchanged()
+            || !matches!(store.is_restart_due(), Ok(false))
+            || self.tree_check().is_in_doubt()
+        {
+            return false;
+        }
+        *completed = Some(CompletedPass {
+            id,
+            scanned: Arc::new(subwallets.iter().map(|(id, _)| *id).collect()),
+            generations: epoch.into_observed(),
+        });
+        true
+    }
+
+    /// How each of `nullifiers` reads in the credit pool notes of the subwallets the last completed
+    /// pass scanned, with that pass, taken under the same store guard. With no last completed pass,
+    /// or for a note outside what it scanned, a nullifier reads [`HeldNullifierState::Unknown`]; so
+    /// does every one a store that does not read leaves unread.
+    pub async fn read_held_nullifiers(&self, nullifiers: &[[u8; 32]]) -> ShieldedPassNullifiers {
+        let mut states: BTreeMap<[u8; 32], HeldNullifierState> = nullifiers
+            .iter()
+            .map(|nullifier| (*nullifier, HeldNullifierState::Unknown))
+            .collect();
+        let store = self.store.read().await;
+        let Some(pass) = self.completed_pass() else {
+            return ShieldedPassNullifiers::new(None, states);
+        };
+        for &id in pass.scanned.iter() {
+            match store.get_all_notes(id) {
+                Ok(notes) => {
+                    for note in notes {
+                        if let Some(state) = states.get_mut(&note.nullifier) {
+                            if note.is_spent {
+                                *state = HeldNullifierState::Spent;
+                            } else if *state == HeldNullifierState::Unknown {
+                                *state = HeldNullifierState::Unspent;
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        wallet_id = %hex::encode(id.wallet_id),
+                        account = id.account_index,
+                        error = %e,
+                        "held nullifier read: notes did not read; none reads unspent"
+                    );
+                    for state in states.values_mut() {
+                        if *state == HeldNullifierState::Unspent {
+                            *state = HeldNullifierState::Unknown;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        ShieldedPassNullifiers::new(Some(pass.id), states)
     }
 
     /// The store as the SDK reads it for the batches it keeps
@@ -502,7 +660,8 @@ impl NetworkShieldedCoordinator {
         self.store_epoch.watch()
     }
 
-    /// Reference to the shared store.
+    /// Reference to the shared store. A write through it must not save a note or clear a spent
+    /// mark: [`Self::read_held_nullifiers`] would read it under a pass that did not scan it.
     pub fn store(&self) -> &Arc<RwLock<FileBackedShieldedStore>> {
         &self.store
     }
@@ -1435,11 +1594,14 @@ impl NetworkShieldedCoordinator {
     /// Have the next pass restart the scan, unless [`restart_scan`](Self::restart_scan) is called
     /// first. For a caller that rewinds a position in a host itself before it restarts.
     pub(crate) async fn mark_restart_due(&self) -> WalletResult<()> {
-        self.store
+        let marked = self
+            .store
             .read()
             .await
             .mark_restart_due()
-            .map_err(PlatformWalletError::shielded_store)
+            .map_err(PlatformWalletError::shielded_store);
+        *self.completed_pass_mark() = None;
+        marked
     }
 
     #[cfg(test)]
@@ -1570,6 +1732,8 @@ impl NetworkShieldedCoordinator {
             summary.sync_unix_seconds = Self::now_unix();
             return summary;
         }
+        let pass_id = ShieldedPassId::next();
+        *self.completed_pass_mark() = None;
 
         let stranded_release = cancel
             .run_until_cancelled(self.prefetch_stranded_release(&subwallets))
@@ -1650,6 +1814,7 @@ impl NetworkShieldedCoordinator {
         let cancelled = cancel.is_cancelled();
         let newly_spent_per_sub = notes.per_subwallet_newly_spent.clone();
 
+        let mut host_evidence = None;
         if let Some(PreScanEvidence {
             judged,
             stale,
@@ -1657,8 +1822,18 @@ impl NetworkShieldedCoordinator {
             recorded,
             recorded_height,
             heightless,
+            fed,
         }) = stranded_release.filter(|_| !cancelled)
         {
+            let evidence = ShieldedPassEvidence::new(
+                pass_id,
+                recorded,
+                recorded_height,
+                notes.covered_height,
+                heightless,
+                fed,
+            );
+            let rule = evidence.rule();
             for (id, _) in &subwallets {
                 if cancel.is_cancelled() {
                     break;
@@ -1668,23 +1843,18 @@ impl NetworkShieldedCoordinator {
                     &self.store,
                     self.shielded_dispatch(),
                     *id,
-                    &recorded,
-                    recorded_height,
+                    rule.recorded,
+                    rule.height,
                     cancel,
                 )
                 .await;
             }
             if !cancel.is_cancelled() {
-                let evidence = PrunedAnchorEvidence {
-                    recorded: &recorded,
-                    height: recorded_height,
-                    scan_covered_height: notes.covered_height,
-                    heightless: heightless.as_ref(),
-                };
-                self.release_stranded_spends(&judged, stale, evidence).await;
-                self.discharge_expired_private_payments(&judged, &journal, evidence)
+                self.release_stranded_spends(&judged, stale, rule).await;
+                self.discharge_expired_private_payments(&judged, &journal, rule)
                     .await;
             }
+            host_evidence = Some(evidence).filter(ShieldedPassEvidence::covers_a_height);
         }
 
         let token_pool_activity = self
@@ -1738,7 +1908,7 @@ impl NetworkShieldedCoordinator {
         }
 
         let changeset = std::mem::take(&mut notes.changeset);
-        self.queue_pass_changeset(&epoch, changeset).await;
+        let host_took_it = self.queue_pass_changeset(&epoch, changeset).await;
 
         #[cfg(test)]
         if let Some(stop) = self.cancel_before_tree_check.lock().unwrap().take() {
@@ -1770,10 +1940,22 @@ impl NetworkShieldedCoordinator {
         summary =
             build_per_wallet_summary(&subwallets, &notes, &newly_spent_per_sub, &balances_per_sub);
         summary.sync_unix_seconds = Self::now_unix();
+        if host_took_it
+            && !cancel.is_cancelled()
+            && superseded_retries == 0
+            && self.complete_pass(pass_id, epoch, &subwallets).await
+        {
+            summary.evidence = host_evidence;
+        }
         summary
     }
 
-    async fn queue_pass_changeset(&self, epoch: &EpochWatch<'_>, mut changeset: ShieldedChangeSet) {
+    /// Whether every host persister took its part of the pass's changeset.
+    async fn queue_pass_changeset(
+        &self,
+        epoch: &EpochWatch<'_>,
+        mut changeset: ShieldedChangeSet,
+    ) -> bool {
         let _fan_out = self.fan_out.lock().await;
         changeset.retain_subwallets(|id| epoch.not_purged(id));
         // What the pass found stays true when the scan was restarted meanwhile. Only its position
@@ -1782,7 +1964,7 @@ impl NetworkShieldedCoordinator {
             changeset.synced_indices.clear();
         }
         if Merge::is_empty(&changeset) {
-            return;
+            return true;
         }
         let delivered_unspent: Vec<(SubwalletId, [u8; 32])> = changeset
             .notes_saved
@@ -1802,9 +1984,9 @@ impl NetworkShieldedCoordinator {
             .collect();
         let delivered_rows = changeset.activity_entries.clone();
         let persisters = self.persisters.read().await;
-        Self::deliver(&persisters, changeset);
+        let mut taken = Self::deliver(&persisters, changeset);
         if delivered_unspent.is_empty() && delivered_rows.is_empty() {
-            return;
+            return taken;
         }
         let mut correction = ShieldedChangeSet::default();
         {
@@ -1838,9 +2020,10 @@ impl NetworkShieldedCoordinator {
             // Under the store's read guard: a row written after it was read here reaches the host
             // from its own writer, after this.
             if !correction.is_empty() {
-                Self::deliver(&persisters, correction);
+                taken &= Self::deliver(&persisters, correction);
             }
         }
+        taken
     }
 
     /// Add to `correction` each row the pass delivered that the store holds changed by now. The
@@ -1870,13 +2053,18 @@ impl NetworkShieldedCoordinator {
         }
     }
 
-    fn deliver(persisters: &BTreeMap<WalletId, WalletPersister>, changeset: ShieldedChangeSet) {
+    fn deliver(
+        persisters: &BTreeMap<WalletId, WalletPersister>,
+        changeset: ShieldedChangeSet,
+    ) -> bool {
+        let mut taken = true;
         for (wallet_id, cs) in changeset.split_by_wallet_id() {
             let Some(persister) = persisters.get(&wallet_id) else {
                 tracing::warn!(
                     wallet_id = %hex::encode(wallet_id),
                     "Shielded sync changeset dropped: no persister registered (host inconsistency)"
                 );
+                taken = false;
                 continue;
             };
             let full = PlatformWalletChangeSet {
@@ -1889,8 +2077,10 @@ impl NetworkShieldedCoordinator {
                     error = %e,
                     "Failed to store shielded changeset from coordinator"
                 );
+                taken = false;
             }
         }
+        taken
     }
 
     /// The token pool step of a pass whose credit pool scan completed: scan the watched token pools
@@ -2010,6 +2200,7 @@ impl NetworkShieldedCoordinator {
         subwallets: &[(SubwalletId, AccountViewingKeys)],
         e: &crate::error::PlatformWalletError,
     ) -> ShieldedSyncPassSummary {
+        *self.completed_pass_mark() = None;
         let mut wallet_ids: Vec<WalletId> = subwallets.iter().map(|(id, _)| id.wallet_id).collect();
         wallet_ids.sort_unstable();
         wallet_ids.dedup();
@@ -2040,7 +2231,8 @@ impl NetworkShieldedCoordinator {
         subwallets: &[(SubwalletId, AccountViewingKeys)],
     ) -> Option<PreScanEvidence<'_>> {
         let judged = self.store_epoch.watch();
-        let (stale, journal, tree_bounds, tree_size) = {
+        let host = self.host_heightless_spends();
+        let (stale, journal, tree_bounds, tree_size, fed) = {
             let store = self.store.read().await;
             let mut stale: Vec<(SubwalletId, StalePendingSpend)> = Vec::new();
             for (id, _) in subwallets {
@@ -2058,11 +2250,12 @@ impl NetworkShieldedCoordinator {
                 &*store,
                 subwallets.iter().map(|(id, _)| id.wallet_id),
             );
-            if stale.is_empty() && journal.is_empty() {
+            if stale.is_empty() && journal.is_empty() && !self.pass_evidence_wanted() {
                 return None;
             }
-            let tree_bounds = heightless_tree_bounds(&*store, &stale, &journal);
-            (stale, journal, tree_bounds, store.tree_size().ok())
+            let mut tree_bounds = heightless_tree_bounds(&*store, &stale, &journal);
+            let fed = feed_host_spends(&*store, &host, &mut tree_bounds);
+            (stale, journal, tree_bounds, store.tree_size().ok(), fed)
         };
 
         use dash_sdk::platform::fetch_current_no_parameters::FetchCurrent;
@@ -2112,6 +2305,7 @@ impl NetworkShieldedCoordinator {
                     recorded,
                     recorded_height: metadata.height,
                     heightless,
+                    fed,
                 })
             }
             Err(e) => {
@@ -3300,7 +3494,12 @@ impl PrunedAnchorEvidence<'_> {
 }
 
 /// What shows that an anchor a record names without its height was recorded
-/// by a given height.
+/// by a given height: the pool was proved, at or below it, to hold as many
+/// leaves as the anchor's tree. [`Self::tree_bound`] bounds that tree from
+/// above ([`ShieldedStore::legacy_anchor_tree_bound`]), while a floor is a
+/// lower bound only, one past the highest note spent on the anchor. A floor
+/// past the bound shows that the bound missed a reset by an earlier build, so
+/// nothing bounds that anchor's tree and it is never shown recorded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HeightlessAnchorEvidence {
     pub(crate) tree_bound: u64,
@@ -3312,7 +3511,9 @@ pub(crate) struct HeightlessAnchorEvidence {
 impl HeightlessAnchorEvidence {
     pub(crate) fn recorded_by(&self, anchor: &[u8; 32], height: u64) -> bool {
         let floor = self.anchor_floors.get(anchor).copied().unwrap_or(0);
-        self.pool_height <= height && self.pool_leaves >= self.tree_bound.max(floor)
+        floor <= self.tree_bound
+            && self.pool_height <= height
+            && self.pool_leaves >= self.tree_bound
     }
 }
 
@@ -3387,6 +3588,63 @@ fn heightless_anchor_floors<S: ShieldedStore>(
     floors
 }
 
+/// Raises the floors in `bounds` ([`heightless_tree_bounds`]) for the anchors of the host's spends,
+/// and returns those spends as fed to the pass: per anchor, the nullifiers of every one whose notes
+/// `store` holds, each of them, in the subwallet named with it. A spend with a note the store lacks
+/// there raised no floor for it, so neither it nor any other spend on its anchor is fed.
+fn feed_host_spends<S: ShieldedStore>(
+    store: &S,
+    host: &[HostHeightlessSpend],
+    bounds: &mut Option<(u64, BTreeMap<[u8; 32], u64>)>,
+) -> FedHeightlessSpends {
+    let mut fed = FedHeightlessSpends::new();
+    if host.is_empty() {
+        return fed;
+    }
+    let Some(tree_bound) = store.legacy_anchor_tree_bound() else {
+        return fed;
+    };
+    let (_, floors) = bounds.get_or_insert_with(|| (tree_bound, BTreeMap::new()));
+    let mut positions: BTreeMap<SubwalletId, BTreeMap<[u8; 32], u64>> = BTreeMap::new();
+    let mut not_fed: BTreeSet<[u8; 32]> = BTreeSet::new();
+    for spend in host {
+        let notes = positions.entry(spend.subwallet).or_insert_with(|| {
+            store
+                .get_all_notes(spend.subwallet)
+                .unwrap_or_else(|error| {
+                    tracing::warn!(
+                        wallet_id = %hex::encode(spend.subwallet.wallet_id),
+                        account = spend.subwallet.account_index,
+                        %error,
+                        "the notes of a host's spends do not read; those spends stay held"
+                    );
+                    Vec::new()
+                })
+                .into_iter()
+                .map(|note| (note.nullifier, note.position))
+                .collect()
+        });
+        let held: Vec<u64> = spend
+            .nullifiers
+            .iter()
+            .filter_map(|nullifier| notes.get(nullifier).copied())
+            .collect();
+        if let Some(highest) = held.iter().max() {
+            let floor = floors.entry(spend.anchor).or_insert(0);
+            *floor = (*floor).max(highest.saturating_add(1));
+        }
+        if held.is_empty() || held.len() < spend.nullifiers.len() {
+            not_fed.insert(spend.anchor);
+        } else {
+            fed.entry(spend.anchor)
+                .or_default()
+                .extend(spend.nullifiers.iter().copied());
+        }
+    }
+    fed.retain(|anchor, _| !not_fed.contains(anchor));
+    fed
+}
+
 /// What [`NetworkShieldedCoordinator::pass_delivery`] hands a sync pass step: `fan_out` held,
 /// the persisters, and the watch the step judged under.
 struct PassDelivery<'a, 'e> {
@@ -3420,6 +3678,8 @@ struct PreScanEvidence<'e> {
     recorded: HashSet<[u8; 32]>,
     recorded_height: u64,
     heightless: Option<HeightlessAnchorEvidence>,
+    /// The host's heightless spends fed into `heightless`.
+    fed: FedHeightlessSpends,
 }
 
 pub(crate) fn private_payment_journal_snapshot<S: ShieldedStore>(

@@ -2,7 +2,8 @@
 //! detected during the note scan (scan-based nullifier matching),
 //! so there is no separate nullifier-sync pass.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,7 +18,8 @@ use crate::manager::sync_loop::{
 };
 use crate::manager::{QuiesceGuard, WalletWorker, COORDINATOR_DRAIN_BUDGET};
 use crate::wallet::platform_wallet::WalletId;
-use crate::wallet::shielded::{NetworkShieldedCoordinator, ShieldedSyncSummary};
+use crate::wallet::shielded::coordinator::{HeightlessAnchorEvidence, PrunedAnchorEvidence};
+use crate::wallet::shielded::{NetworkShieldedCoordinator, ShieldedSyncSummary, SubwalletId};
 
 /// Default cadence — 60s. Shielded sync is heavier than address sync (chunked at 2048 entries with
 /// trial decryption per entry), so this is conservative compared to the 15s address-sync cadence.
@@ -55,6 +57,222 @@ pub struct ShieldedSyncPassSummary {
     /// Unix seconds at which the pass completed. `0` means "no pass ran" (e.g. a concurrent pass
     /// was already in flight and we skipped).
     pub sync_unix_seconds: u64,
+    /// The evidence the pass judged anchors by, for a host that judges its own held spends by the
+    /// same rule. `None` unless the pass is the last completed one
+    /// ([`NetworkShieldedCoordinator::last_completed_pass`]), read Platform's recorded anchor set
+    /// before its note scan, and the scan covers a height.
+    pub evidence: Option<ShieldedPassEvidence>,
+}
+
+/// One sync pass, unique within the process and increasing in the order the passes start. Not kept
+/// across a restart: evidence is never persisted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ShieldedPassId(u64);
+
+impl ShieldedPassId {
+    pub(crate) fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// How a held nullifier reads in the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldNullifierState {
+    /// A note of a subwallet the last completed pass scanned carries it and is not marked spent.
+    Unspent,
+    /// A note of a subwallet the last completed pass scanned carries it and is marked spent.
+    Spent,
+    /// No such note carries it (a token pool's notes are not read), no pass has completed, it was
+    /// not asked for, or the store did not read.
+    Unknown,
+}
+
+/// Held nullifiers as read in the store ([`NetworkShieldedCoordinator::read_held_nullifiers`]),
+/// with the last pass completed when they were read.
+#[derive(Debug, Clone)]
+pub struct ShieldedPassNullifiers {
+    pass_id: Option<ShieldedPassId>,
+    states: BTreeMap<[u8; 32], HeldNullifierState>,
+}
+
+impl ShieldedPassNullifiers {
+    pub(crate) fn new(
+        pass_id: Option<ShieldedPassId>,
+        states: BTreeMap<[u8; 32], HeldNullifierState>,
+    ) -> Self {
+        Self { pass_id, states }
+    }
+
+    /// The last pass completed when these were read; `None` when none was
+    /// ([`NetworkShieldedCoordinator::last_completed_pass`]).
+    pub fn pass_id(&self) -> Option<ShieldedPassId> {
+        self.pass_id
+    }
+
+    pub fn state(&self, nullifier: &[u8; 32]) -> HeldNullifierState {
+        self.states
+            .get(nullifier)
+            .copied()
+            .unwrap_or(HeldNullifierState::Unknown)
+    }
+}
+
+/// A spend the host holds whose anchor's height it does not know, fed to the next passes
+/// ([`NetworkShieldedCoordinator::set_host_heightless_spends`]): the subwallet whose notes it
+/// spends, its anchor and its nullifiers. The pass bounds the anchor's tree from the store's own
+/// notes and tree, never from anything else the host has. Only a spend saved before this build
+/// first opened the store qualifies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostHeightlessSpend {
+    pub subwallet: SubwalletId,
+    pub anchor: [u8; 32],
+    pub nullifiers: Vec<[u8; 32]>,
+}
+
+/// The heightless spends a pass was fed: per anchor, the nullifiers of every host spend whose notes
+/// the store held, each of them, in the named subwallet before the scan.
+pub(crate) type FedHeightlessSpends = BTreeMap<[u8; 32], BTreeSet<[u8; 32]>>;
+
+/// The evidence one sync pass judged anchors by: the credit pool's recorded anchor set read before
+/// its note scan, the heights the set and the scan were proved at, the pass's bounds on the trees
+/// of anchors named without their heights, and the host's heightless spends it fed into those
+/// bounds.
+///
+/// Built only by a pass, whose own release judges by this same value. Its judgement is
+/// [`Self::proves_pruned`], the coordinator's own rule; the heights are there to report, not to
+/// compare. The coordinator releases nothing on a host's behalf from it.
+#[derive(Debug, Clone)]
+pub struct ShieldedPassEvidence {
+    pass_id: ShieldedPassId,
+    recorded: Arc<HashSet<[u8; 32]>>,
+    anchor_set_height: u64,
+    /// Always known in evidence a summary reports.
+    scan_covered_height: Option<u64>,
+    heightless: Option<HeightlessAnchorEvidence>,
+    fed: FedHeightlessSpends,
+}
+
+impl ShieldedPassEvidence {
+    pub(crate) fn new(
+        pass_id: ShieldedPassId,
+        recorded: HashSet<[u8; 32]>,
+        anchor_set_height: u64,
+        scan_covered_height: Option<u64>,
+        heightless: Option<HeightlessAnchorEvidence>,
+        fed: FedHeightlessSpends,
+    ) -> Self {
+        Self {
+            pass_id,
+            recorded: Arc::new(recorded),
+            anchor_set_height,
+            scan_covered_height,
+            heightless,
+            fed,
+        }
+    }
+
+    pub(crate) fn rule(&self) -> PrunedAnchorEvidence<'_> {
+        PrunedAnchorEvidence {
+            recorded: &self.recorded,
+            height: self.anchor_set_height,
+            scan_covered_height: self.scan_covered_height,
+            heightless: self.heightless.as_ref(),
+        }
+    }
+
+    pub(crate) fn covers_a_height(&self) -> bool {
+        self.scan_covered_height.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fed(&self) -> &FedHeightlessSpends {
+        &self.fed
+    }
+
+    /// The pass, the height its anchor set was proved at (Ha) and the height its note scan covers
+    /// (Hn), both from response metadata.
+    pub fn heights(&self) -> (ShieldedPassId, u64, u64) {
+        (
+            self.pass_id,
+            self.anchor_set_height,
+            self.scan_covered_height.unwrap_or(0),
+        )
+    }
+
+    /// The set's height when the set holds `anchor`: a height to keep as the anchor's for one taken
+    /// without its own. `None` when the set lacks it: no height is known then.
+    pub fn anchor_recorded_at(&self, anchor: &[u8; 32]) -> Option<u64> {
+        self.recorded
+            .contains(anchor)
+            .then_some(self.anchor_set_height)
+    }
+
+    /// Whether a spend built on the credit pool's `anchor` is proven unable to execute after this
+    /// pass, with anything it did at or below the set's height seen by the pass's scan: the
+    /// coordinator's release rule, judged on this pass's evidence. A token pool's anchor is never
+    /// in the set and must not be judged here.
+    ///
+    /// `anchor_height` is a height Platform's set is known to have held `anchor` at: the height of
+    /// the set the spend took it from, or [`Self::anchor_recorded_at`] of an earlier pass. An
+    /// anchor with no known height is judged only by
+    /// [`Self::proves_heightless_spend_cannot_execute`].
+    ///
+    /// The spend's nullifiers must still read unspent in store state no older than this pass
+    /// ([`Self::proves_spend_cannot_execute`]).
+    pub fn proves_pruned(&self, anchor: &[u8; 32], anchor_height: u64) -> bool {
+        self.rule().proves_pruned(anchor, Some(anchor_height))
+    }
+
+    /// Whether a spend of `nullifiers` built on `anchor` is proven never to execute: `reading` was
+    /// taken with this pass the last completed one, every one of `nullifiers` reads
+    /// [`HeldNullifierState::Unspent`] in it, and [`Self::proves_pruned`] holds.
+    ///
+    /// A spend without nullifiers is never proven. An `Unspent` read means no spend showed in the
+    /// range the pass scanned; below a watermark restored from the host, it trusts that the host's
+    /// snapshot of notes and watermark was consistent. Parsing the anchor from the spend's signed
+    /// bytes, the host's own records of the nullifiers, settling under the guard that keeps the
+    /// next pass from starting, and the durable settle before the hold lifts stay with the host.
+    pub fn proves_spend_cannot_execute(
+        &self,
+        reading: &ShieldedPassNullifiers,
+        anchor: &[u8; 32],
+        anchor_height: u64,
+        nullifiers: &[[u8; 32]],
+    ) -> bool {
+        self.reads_unspent(reading, nullifiers) && self.proves_pruned(anchor, anchor_height)
+    }
+
+    /// [`Self::proves_spend_cannot_execute`] for a spend whose anchor's height is not known: the
+    /// pool was proved to have reached the anchor's tree at or below the set's height, and no note
+    /// spent on the anchor lies past the store's tree bound. Only a spend fed to this pass
+    /// ([`NetworkShieldedCoordinator::set_host_heightless_spends`]) with `anchor` and every one of
+    /// `nullifiers` is judged; any other is held. `nullifiers` is the spend's full list, as fed.
+    pub fn proves_heightless_spend_cannot_execute(
+        &self,
+        reading: &ShieldedPassNullifiers,
+        anchor: &[u8; 32],
+        nullifiers: &[[u8; 32]],
+    ) -> bool {
+        self.reads_unspent(reading, nullifiers)
+            && self
+                .fed
+                .get(anchor)
+                .is_some_and(|fed| nullifiers.iter().all(|nullifier| fed.contains(nullifier)))
+            && self.rule().proves_pruned(anchor, None)
+    }
+
+    fn reads_unspent(&self, reading: &ShieldedPassNullifiers, nullifiers: &[[u8; 32]]) -> bool {
+        reading.pass_id == Some(self.pass_id)
+            && !nullifiers.is_empty()
+            && nullifiers
+                .iter()
+                .all(|nullifier| reading.state(nullifier) == HeldNullifierState::Unspent)
+    }
 }
 
 impl ShieldedSyncPassSummary {
