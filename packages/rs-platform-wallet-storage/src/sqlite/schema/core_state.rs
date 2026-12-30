@@ -21,7 +21,9 @@ use crate::sqlite::error::WalletStorageError;
 use crate::sqlite::load_ctx::{LoadCtx, LoadSite};
 use crate::sqlite::schema::blob::impl_persistable_blob;
 use crate::sqlite::schema::core_pool::{self, owning_account_for_script, OwningAccount};
-use crate::sqlite::schema::{asset_locks, blob, core_dismissed_txids, core_history};
+use crate::sqlite::schema::{
+    asset_locks, blob, core_block_spends, core_dismissed_txids, core_history,
+};
 
 // PUBLIC material only: core-chain state reaching `record_blob` /
 // `islock_blob` (transaction records + InstantLocks are public chain data).
@@ -277,6 +279,7 @@ pub fn apply(
     // Before the sweeps, which return early when there are none: a
     // dismissal is written in the same transaction as the removal it records.
     core_dismissed_txids::apply(tx, wallet_id, &cs.dismissal_changes)?;
+    core_block_spends::apply(tx, wallet_id, cs)?;
     // Sweeps run last so a winner arriving in this very changeset has its
     // own rows committed before the removal below touches the coins it took,
     // and batch by batch in order: each sweep is only true of the wallet it
@@ -379,6 +382,7 @@ pub fn apply(
             };
             released.retain(|outpoint| !claims.contains(outpoint));
         }
+        core_block_spends::keep_spent(tx, wallet_id, &mut released)?;
         for loser_txid in &batch.txids {
             apply_sweep(
                 tx,
@@ -527,6 +531,7 @@ pub fn apply_truncation(
     }
     let plan = planner.finish();
 
+    core_block_spends::delete_above(tx, wallet_id, truncation.height)?;
     for txid in &plan.removed {
         let key: &[u8] = txid.as_ref();
         // The hold a sweep left for this transaction on a coin that was never funded. Before the
@@ -1171,8 +1176,9 @@ fn upsert_sync_state(
 ///
 /// # Reconstructed (safety-critical-correct)
 ///
-/// - **Unspent UTXOs** (`new_utxos`): every `spent = 0` row — the balance
-///   source (no-silent-zero); confirmation height comes from the matching
+/// - **Unspent UTXOs** (`new_utxos`): every `spent = 0` row but those of coins
+///   a processed block spent (`core_block_spends`) — the balance source
+///   (no-silent-zero); confirmation height comes from the matching
 ///   `core_transactions` row. A missing row or height loads as unconfirmed.
 /// - **Transaction records**: height-only rows supply UTXO confirmation
 ///   metadata but are not emitted as records. Blob-bearing rows are decoded
@@ -1272,7 +1278,9 @@ pub fn load_state(
     {
         let mut stmt = conn.prepare(
             "SELECT length(outpoint), outpoint, value, length(script), script \
-             FROM core_utxos WHERE wallet_id = ?1 AND spent = 0",
+             FROM core_utxos u WHERE wallet_id = ?1 AND spent = 0 \
+               AND NOT EXISTS (SELECT 1 FROM core_block_spends b \
+                               WHERE b.wallet_id = u.wallet_id AND b.outpoint = u.outpoint)",
         )?;
         let mut rows = stmt.query(params![wallet_id.as_slice()])?;
         while let Some(row) = rows.next()? {
@@ -1650,7 +1658,9 @@ pub fn list_unspent_utxos(
 ) -> Result<BTreeMap<u32, Vec<UnspentRow>>, WalletStorageError> {
     let mut stmt = conn.prepare_cached(
         "SELECT outpoint, value, script \
-         FROM core_utxos WHERE wallet_id = ?1 AND spent = 0",
+         FROM core_utxos u WHERE wallet_id = ?1 AND spent = 0 \
+           AND NOT EXISTS (SELECT 1 FROM core_block_spends b \
+                           WHERE b.wallet_id = u.wallet_id AND b.outpoint = u.outpoint)",
     )?;
     let rows = stmt.query_map(params![wallet_id.as_slice()], |row| {
         let op_bytes: Vec<u8> = row.get(0)?;
@@ -3325,4 +3335,6 @@ mod tests {
         corrupt.extend_from_slice(&[0xFFu8; 4]);
         assert_eq!(chain_lock_height(&corrupt), None);
     }
+
+    mod block_spends;
 }

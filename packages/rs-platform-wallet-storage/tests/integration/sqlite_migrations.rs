@@ -106,6 +106,16 @@ fn tc027_smoke_insert_every_table() {
             &[&wallet_id.as_slice(), &txid],
         ),
         (
+            "core_block_spends",
+            "INSERT INTO core_block_spends (wallet_id, outpoint, height, block_hash, spender_txid) VALUES (?1, ?2, 0, X'00', X'00')",
+            &[&wallet_id.as_slice(), &outpoint],
+        ),
+        (
+            "core_block_spends_migrated",
+            "INSERT INTO core_block_spends_migrated (wallet_id) VALUES (?1)",
+            &[&wallet_id.as_slice()],
+        ),
+        (
             "core_sync_state",
             "INSERT INTO core_sync_state (wallet_id, last_processed_height, synced_height) VALUES (?1, NULL, NULL)",
             &[&wallet_id.as_slice()],

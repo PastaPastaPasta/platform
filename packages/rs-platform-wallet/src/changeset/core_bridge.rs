@@ -497,6 +497,7 @@ async fn project_event_into_batch(
         _ => None,
     };
     let mut core = build_core_changeset(wallet_manager, event).await;
+    core.merge(captured_block_spends(wallet_manager, event).await);
     let asset_locks = reconstruct_asset_locks_for_event(wallet_manager, event).await;
     let payments = sent_payment_verdicts(wallet_manager, event).await;
     let entry = batch.entry(wallet_id).or_default();
@@ -523,6 +524,37 @@ async fn project_event_into_batch(
     entry.asset_locks.merge(asset_locks);
     merge_payment_overlays(&mut entry.payments, payments);
     entry.carries_balance |= event_balance(event).is_some();
+}
+
+/// Every block spend the event's wallet captured since the last projected event. Drained with any
+/// event: a block whose only wallet fact is a spend of a claimed coin raises none of its own.
+///
+/// After a truncation, also the spends captured since then that are stored already: the
+/// truncation's delete must not take them.
+async fn captured_block_spends(
+    wallet_manager: &Arc<RwLock<WalletManager<PlatformWalletInfo>>>,
+    event: &WalletEvent,
+) -> CoreChangeSet {
+    let truncated_above = match event {
+        WalletEvent::ChainTruncated { height, .. } => Some(*height),
+        _ => None,
+    };
+    let mut block_spends = Vec::new();
+    if let Some(info) = wallet_manager
+        .read()
+        .await
+        .get_wallet_info(&event.wallet_id())
+    {
+        if truncated_above.is_some() {
+            block_spends.extend(info.take_truncation_replay());
+        }
+        block_spends.extend(info.drain_block_spends());
+    }
+    CoreChangeSet {
+        block_spends,
+        block_spends_truncated_above: truncated_above,
+        ..CoreChangeSet::default()
+    }
 }
 
 /// Give every wallet whose batch holds a balance-bearing event its account
@@ -1175,6 +1207,13 @@ fn commit_wallet<P>(
             if let Some(h) = proposed_height {
                 diag.record_frozen(h);
             }
+        }
+        if !persister
+            .capabilities()
+            .contains(PersistenceCapabilities::CORE_BLOCK_SPENDS)
+        {
+            core.block_spends.clear();
+            core.block_spends_truncated_above = None;
         }
         if core.is_empty_no_records() && Merge::is_empty(&asset_locks) && payments.is_none() {
             return;
@@ -2309,6 +2348,8 @@ impl CoreChangeSet {
             && self.account_highest_used.is_empty()
             && self.utxo_credit_verdicts.is_empty()
             && self.outpoint_locks.is_empty()
+            && self.block_spends.is_empty()
+            && self.block_spends_truncated_above.is_none()
             && self.account_balances.is_empty()
             && self.dismissal_changes.is_empty()
     }
@@ -2325,6 +2366,9 @@ mod sent_payment_verdict_tests;
 
 #[cfg(test)]
 mod chain_truncation_tests;
+
+#[cfg(test)]
+mod block_spend_tests;
 
 #[cfg(test)]
 mod contact_watch_only_projection_tests;

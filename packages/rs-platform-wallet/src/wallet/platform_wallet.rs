@@ -57,6 +57,7 @@ use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use super::asset_lock::manager::AssetLockManager;
 use super::asset_lock::sync::locate::{BlockHeaderSource, DapiSpvLocator};
 use super::asset_lock::tracked::TrackedAssetLock;
+use super::block_spends::BlockSpendCapture;
 use super::core::{CoreWallet, WalletBalance, WalletGeneration};
 #[cfg(feature = "shielded")]
 use super::identity::network::ConfiguredBatchStore;
@@ -519,6 +520,8 @@ pub struct PlatformWalletInfo {
     /// Session-scoped double-spend evidence for tracked asset locks — see
     /// [`ObservedInputConflict`].
     pub observed_input_conflicts: std::sync::Mutex<BTreeMap<OutPoint, ObservedInputConflict>>,
+    /// The wallet's coins that processed blocks spent, on their way to the store.
+    pub(crate) block_spends: BlockSpendCapture,
     /// Outpoints of this wallet's coins that a ChainLocked transaction
     /// spent, kept for the records the ChainLock dropped.
     pub finalized_spends: std::collections::HashSet<OutPoint>,
@@ -555,6 +558,7 @@ impl PlatformWalletInfo {
             identity_manager: IdentityManager::new(),
             tracked_asset_locks: BTreeMap::new(),
             observed_input_conflicts: Default::default(),
+            block_spends: Default::default(),
             finalized_spends: Default::default(),
             replayed_lock_spends: Default::default(),
             dpns_name_states: BTreeMap::new(),

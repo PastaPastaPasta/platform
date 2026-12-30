@@ -385,6 +385,9 @@ pub trait PlatformWalletPersistence: Send + Sync {
     ///   later would tell that its confirmation is gone.
     /// - The stored `synced_height` and `last_processed_height` come down to the height when they
     ///   are above it.
+    /// - A backend that attests
+    ///   [`CORE_BLOCK_SPENDS`](crate::changeset::PersistenceCapabilities::CORE_BLOCK_SPENDS)
+    ///   deletes the stored block spends above the height.
     ///
     /// A fork is a write of its own and is never merged into a changeset: what is stored before it
     /// belongs to the replaced blocks and what is stored after it to the new ones. Applying the

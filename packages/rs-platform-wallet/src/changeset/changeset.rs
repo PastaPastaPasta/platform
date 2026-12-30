@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use dashcore::blockdata::transaction::{OutPoint, Transaction};
 use dashcore::ephemerealdata::chain_lock::ChainLock;
 use dashcore::ephemerealdata::instant_lock::InstantLock;
-use dashcore::Txid;
+use dashcore::{BlockHash, Txid};
 
 use dash_sdk::platform::address_sync::AddressFunds;
 use dpp::prelude::AssetLockProof;
@@ -181,6 +181,25 @@ pub struct CoreChangeSet {
     #[cfg_attr(feature = "serde", serde(default))]
     pub outpoint_locks: BTreeMap<OutPoint, bool>,
 
+    /// The wallet's coins that processed blocks spent, in capture order: those an account held, a
+    /// record of the wallet spent, or the host had restored a spent claim on.
+    ///
+    /// The durable form of what `observed_spent_outpoints` keeps only until the finality boundary:
+    /// a release never sets such a coin unspent, also after a restart. Only a replaced block
+    /// ([`Self::block_spends_truncated_above`],
+    /// [`store_chain_truncation`](crate::changeset::PlatformWalletPersistence::store_chain_truncation),
+    /// a header check), a reset of the wallet's chain data or the wallet's removal takes one back.
+    ///
+    /// A persister upserts by outpoint in this order, so the last capture of a coin wins.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub block_spends: Vec<BlockSpend>,
+
+    /// Set by the round that follows a chain truncation: stored block spends above this height are
+    /// of a replaced branch and are deleted before this round's own are written. Merge keeps the
+    /// minimum.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub block_spends_truncated_above: Option<u32>,
+
     /// This wallet's balance in each account that holds its own coins, for the store's account
     /// rows. Computed by the rule the live per-account read uses ([`own_account_balances`]), so a
     /// stored row matches what that read reports.
@@ -197,6 +216,21 @@ pub struct CoreChangeSet {
     /// [`own_account_balances`]: crate::wallet::core::account_balance::own_account_balances
     #[cfg_attr(feature = "serde", serde(skip))]
     pub account_balances: BTreeMap<AccountType, WalletCoreBalance>,
+}
+
+/// One of the wallet's coins spent by a transaction in a processed block — see
+/// [`CoreChangeSet::block_spends`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct BlockSpend {
+    /// The coin spent.
+    pub outpoint: OutPoint,
+    /// Height of the block that spent it.
+    pub height: u32,
+    /// Hash of that block.
+    pub block_hash: BlockHash,
+    /// The transaction that spent it.
+    pub spender_txid: Txid,
 }
 
 /// Why the engine did not credit a `Received` / `Change` output of a
@@ -649,6 +683,15 @@ impl Merge for CoreChangeSet {
 
         self.outpoint_locks.extend(other.outpoint_locks);
 
+        if let Some(fork) = other.block_spends_truncated_above {
+            self.block_spends.retain(|spend| spend.height <= fork);
+            self.block_spends_truncated_above = Some(
+                self.block_spends_truncated_above
+                    .map_or(fork, |existing| existing.min(fork)),
+            );
+        }
+        self.block_spends.extend(other.block_spends);
+
         self.account_balances.extend(other.account_balances);
     }
 
@@ -670,6 +713,8 @@ impl Merge for CoreChangeSet {
             && self.last_applied_chain_lock.is_none()
             && self.utxo_credit_verdicts.is_empty()
             && self.outpoint_locks.is_empty()
+            && self.block_spends.is_empty()
+            && self.block_spends_truncated_above.is_none()
             && self.account_balances.is_empty()
     }
 }

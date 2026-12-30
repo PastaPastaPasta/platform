@@ -36,8 +36,8 @@ pub use chain_fork_plan::{
 pub(crate) use changeset::account_address_pool_entries;
 pub use changeset::{
     upsert_pending_contact_crypto, AccountAddressPoolEntry, AccountRegistrationEntry,
-    AssetLockChangeSet, AssetLockEntry, AssetLockRecipient, ChainTruncation, ContactChangeSet,
-    ContactRequestEntry, CoreChangeSet, DismissalChange, DpnsNameSaleStatus,
+    AssetLockChangeSet, AssetLockEntry, AssetLockRecipient, BlockSpend, ChainTruncation,
+    ContactChangeSet, ContactRequestEntry, CoreChangeSet, DismissalChange, DpnsNameSaleStatus,
     DpnsNameStateChangeSet, DpnsNameStateEntry, DpnsNameStateKey, HighestUsedIndexes,
     IdentityChangeSet, IdentityEntry, IdentityKeyDerivationIndices, IdentityKeyEntry,
     IdentityKeysChangeSet, InvitationChangeSet, InvitationEntry, InvitationStatus,

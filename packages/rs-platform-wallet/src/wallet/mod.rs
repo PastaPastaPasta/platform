@@ -1,6 +1,7 @@
 pub mod address_pool_restore;
 pub mod apply;
 pub mod asset_lock;
+mod block_spends;
 pub mod core;
 pub mod core_address_key;
 pub mod identity;

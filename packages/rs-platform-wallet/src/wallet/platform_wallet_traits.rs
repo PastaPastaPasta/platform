@@ -35,6 +35,7 @@ impl WalletInfoInterface for PlatformWalletInfo {
             identity_manager: super::identity::IdentityManager::new(),
             tracked_asset_locks: std::collections::BTreeMap::new(),
             observed_input_conflicts: Default::default(),
+            block_spends: Default::default(),
             finalized_spends: Default::default(),
             replayed_lock_spends: Default::default(),
             dpns_name_states: std::collections::BTreeMap::new(),
@@ -55,6 +56,7 @@ impl WalletInfoInterface for PlatformWalletInfo {
             identity_manager: super::identity::IdentityManager::new(),
             tracked_asset_locks: std::collections::BTreeMap::new(),
             observed_input_conflicts: Default::default(),
+            block_spends: Default::default(),
             finalized_spends: Default::default(),
             replayed_lock_spends: Default::default(),
             dpns_name_states: std::collections::BTreeMap::new(),
@@ -167,6 +169,7 @@ impl WalletInfoInterface for PlatformWalletInfo {
     }
 
     fn update_last_processed_height(&mut self, current_height: u32) {
+        self.block_spends.forget_unconfirmed_inputs();
         self.core_wallet
             .update_last_processed_height(current_height);
     }
@@ -190,6 +193,7 @@ impl WalletInfoInterface for PlatformWalletInfo {
     fn truncate_above(&mut self, height: CoreBlockHeight) -> Result<Truncation, key_wallet::Error> {
         let before = self.core_wallet.metadata.synced_height;
         let truncation = self.core_wallet.truncate_above(height)?;
+        self.block_spends.truncate_above(height);
         self.rewind_barrier.note_truncated();
         self.note_in_memory_rewind(before);
         Ok(truncation)
@@ -349,6 +353,14 @@ impl WalletTransactionChecker for PlatformWalletInfo {
         update_balance: bool,
     ) -> TransactionCheckResult {
         // TODO: some logic must here - restore
+        let mined = context
+            .block_info()
+            .filter(|_| update_state && !tx.is_coin_base())
+            .copied()
+            .map(|block| (block, self.tracked_inputs(tx, &block)));
+        if mined.is_none() && update_state {
+            self.block_spends.forget_unconfirmed_inputs();
+        }
         let mut result = self
             .core_wallet
             .check_core_transaction(tx, context, wallet, update_state, update_balance)
@@ -364,6 +376,9 @@ impl WalletTransactionChecker for PlatformWalletInfo {
                     .chain(&result.updated_records)
                     .filter(|record| record.context.is_chain_locked()),
             ));
+        }
+        if let Some((block, tracked)) = mined {
+            self.capture_block_spends(tx, &block, tracked, &result);
         }
         result
     }

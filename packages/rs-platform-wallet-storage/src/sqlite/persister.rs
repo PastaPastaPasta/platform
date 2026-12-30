@@ -11,8 +11,9 @@ use dpp::prelude::Identifier;
 use key_wallet::account::AccountType;
 use key_wallet::managed_account::address_pool::AddressPoolType;
 use platform_wallet::changeset::{
-    ChainTruncation, ClientStartState, ClientWalletStartState, Merge, PersistenceCapabilities,
-    PersistenceError, PersistenceErrorKind, PlatformWalletChangeSet, PlatformWalletPersistence,
+    BlockSpend, ChainTruncation, ClientStartState, ClientWalletStartState, Merge,
+    PersistenceCapabilities, PersistenceError, PersistenceErrorKind, PlatformWalletChangeSet,
+    PlatformWalletPersistence,
 };
 use platform_wallet::outbox::store::OutboxStoreError;
 use platform_wallet::wallet::identity::ManagedIdentity;
@@ -699,6 +700,96 @@ impl SqlitePersister {
         Ok(status)
     }
 
+    /// Every coin of `wallet_id` that a processed block spent, by outpoint. None of them is
+    /// released as unspent or handed back by `load()`.
+    pub fn block_spent_outpoints(
+        &self,
+        wallet_id: &WalletId,
+    ) -> Result<BTreeMap<dashcore::OutPoint, BlockSpend>, WalletStorageError> {
+        schema::core_block_spends::load(&*self.conn()?, wallet_id)
+    }
+
+    /// Delete `wallet_id`'s block spends above `height` and return how many went: for a rewind of
+    /// its chain data to `height`, after which the scan captures those still on the chain again.
+    pub fn delete_block_spends_above(
+        &self,
+        wallet_id: &WalletId,
+        height: u32,
+    ) -> Result<usize, PersistenceError> {
+        self.write_block_spends(wallet_id, "delete_block_spends_above", |tx| {
+            schema::core_block_spends::delete_above(tx, wallet_id, height)
+        })
+    }
+
+    /// Delete every block spend of `wallet_id` and return how many went: for a reset of its chain
+    /// data.
+    pub fn clear_block_spends(&self, wallet_id: &WalletId) -> Result<usize, PersistenceError> {
+        self.write_block_spends(wallet_id, "clear_block_spends", |tx| {
+            schema::core_block_spends::clear(tx, wallet_id)
+        })
+    }
+
+    /// Delete `wallet_id`'s block spends whose block is not the one `chain` has at their height,
+    /// at or below a ChainLock too, and return how many went. `None`, or a height `chain` does not
+    /// name, keeps them.
+    pub fn delete_block_spends_off_chain(
+        &self,
+        wallet_id: &WalletId,
+        chain: &BTreeMap<u32, Option<dashcore::BlockHash>>,
+    ) -> Result<usize, PersistenceError> {
+        self.write_block_spends(wallet_id, "delete_block_spends_off_chain", |tx| {
+            schema::core_block_spends::delete_off_chain(tx, wallet_id, chain)
+        })
+    }
+
+    /// Store a block spend of `wallet_id`'s coin found outside block processing, with the coin
+    /// marked spent.
+    pub fn record_found_block_spend(
+        &self,
+        wallet_id: &WalletId,
+        spend: BlockSpend,
+    ) -> Result<(), PersistenceError> {
+        self.write_block_spends(wallet_id, "record_found_block_spend", |tx| {
+            schema::core_block_spends::record(tx, wallet_id, &spend)
+        })
+    }
+
+    /// Whether [`mark_block_spends_migration_done`](Self::mark_block_spends_migration_done) was
+    /// called for `wallet_id`. Until then the host owes it the block spends from before they were
+    /// stored. [`clear_block_spends`](Self::clear_block_spends) keeps the mark.
+    pub fn block_spends_migration_done(
+        &self,
+        wallet_id: &WalletId,
+    ) -> Result<bool, WalletStorageError> {
+        schema::core_block_spends::migration_done(&*self.conn()?, wallet_id)
+    }
+
+    /// Record that `wallet_id`'s block spends from before they were stored are recovered.
+    /// Idempotent; removed only with the wallet.
+    pub fn mark_block_spends_migration_done(
+        &self,
+        wallet_id: &WalletId,
+    ) -> Result<(), PersistenceError> {
+        self.write_block_spends(wallet_id, "mark_block_spends_migration_done", |tx| {
+            schema::core_block_spends::mark_migration_done(tx, wallet_id)
+        })
+    }
+
+    fn write_block_spends<T>(
+        &self,
+        wallet_id: &WalletId,
+        operation: &'static str,
+        write: impl FnOnce(&Connection) -> Result<T, WalletStorageError>,
+    ) -> Result<T, PersistenceError> {
+        self.ensure_writable(operation)?;
+        let mut conn = self.conn()?;
+        let tx = conn.transaction().map_err(WalletStorageError::from)?;
+        let written = write(&tx)?;
+        schema::versions::bump_domain(&tx, wallet_id, schema::versions::Domain::Core)?;
+        tx.commit().map_err(WalletStorageError::from_commit)?;
+        Ok(written)
+    }
+
     /// Read every identity that belongs to NO wallet, each already
     /// carrying its own persisted public keys.
     ///
@@ -995,6 +1086,7 @@ impl PlatformWalletPersistence for SqlitePersister {
             .union(PersistenceCapabilities::CORE_SWEEP_REMOVAL)
             .union(PersistenceCapabilities::DASHPAY_PAYMENTS)
             .union(PersistenceCapabilities::OUTPOINT_LOCKS)
+            .union(PersistenceCapabilities::CORE_BLOCK_SPENDS)
             // `platform_addrs::apply` writes the `P2pqkh` entries and
             // `platform_addrs::load_entry` hands every row back.
             .union(PersistenceCapabilities::PLATFORM_P2PQKH_ADDRESSES);
@@ -2098,20 +2190,22 @@ mod tests {
         // Not rehydrated by `load()`, but read on demand by a production
         // entry point, so the state is reachable rather than abandoned.
         const READ_BY_A_DEDICATED_API: &[&str] = &[
-            "core_transaction_inputs", // core_history::apply
-            "dpns_name_states",        // get_dpns_name_state
-            "meta_contact",            // the kv object store
-            "meta_data_versions",      // schema::versions
-            "meta_global",             // the kv object store
-            "meta_identity",           // the kv object store
-            "meta_platform_address",   // the kv object store
-            "meta_store_generation",   // schema::versions
-            "meta_token",              // the kv object store
-            "meta_wallet",             // the kv object store
-            "outbox_attempts",         // pending_operation_store
-            "outbox_gates",            // pending_operation_store
-            "outbox_operations",       // pending_operation_store
-            "tracked_masternodes",     // load_tracked_masternodes
+            "core_block_spends",          // block_spent_outpoints
+            "core_block_spends_migrated", // block_spends_migration_done
+            "core_transaction_inputs",    // core_history::apply
+            "dpns_name_states",           // get_dpns_name_state
+            "meta_contact",               // the kv object store
+            "meta_data_versions",         // schema::versions
+            "meta_global",                // the kv object store
+            "meta_identity",              // the kv object store
+            "meta_platform_address",      // the kv object store
+            "meta_store_generation",      // schema::versions
+            "meta_token",                 // the kv object store
+            "meta_wallet",                // the kv object store
+            "outbox_attempts",            // pending_operation_store
+            "outbox_gates",               // pending_operation_store
+            "outbox_operations",          // pending_operation_store
+            "tracked_masternodes",        // load_tracked_masternodes
         ];
         const INFRASTRUCTURE: &[&str] = &["refinery_schema_history"];
         // First pre-repair bytes, retained for recovery.

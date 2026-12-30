@@ -154,12 +154,19 @@ impl PersistenceCapabilities {
     /// owned one, so the wallet builds no external funding for it.
     pub const ASSET_LOCK_PLATFORM_ADDRESS_RECIPIENTS: Self = Self(1 << 19);
 
+    /// A stored changeset's `block_spends` are durably upserted by outpoint, after
+    /// `block_spends_truncated_above` deleted the stored ones above that height in the same
+    /// transaction, and a stored one keeps its coin from being released as unspent. A backend
+    /// without this bit is sent neither field: after the finality prune, a release can then give
+    /// back a coin a block spent.
+    pub const CORE_BLOCK_SPENDS: Self = Self(1 << 20);
+
     /// Index of the highest bit declared above. It lives here, beside the constants, so adding a
     /// bit and bumping this is one edit in one place — and `every_declared_bit_has_a_stable_name`
     /// walks up to it, so a new bit that never reaches `KNOWN` fails a test instead of gating
     /// behaviour invisibly. The same test asserts nothing above it is named, which is what catches
     /// a bit added without bumping this.
-    const HIGHEST_DECLARED_BIT: u32 = 19;
+    const HIGHEST_DECLARED_BIT: u32 = 20;
 
     /// Capabilities required before funding an invitation voucher and exporting its key: the
     /// invitation's record, the funding lock's row it belongs to and the funding indices, stored
@@ -330,6 +337,10 @@ impl PersistenceCapabilities {
                 PersistenceCapabilities::ASSET_LOCK_PLATFORM_ADDRESS_RECIPIENTS,
                 "asset_lock_platform_address_recipients",
             ),
+            (
+                PersistenceCapabilities::CORE_BLOCK_SPENDS,
+                "core_block_spends",
+            ),
         ];
 
         KNOWN
@@ -340,7 +351,7 @@ impl PersistenceCapabilities {
 }
 
 const _: () = assert!(
-    PersistenceCapabilities::ASSET_LOCK_PLATFORM_ADDRESS_RECIPIENTS.bits()
+    PersistenceCapabilities::CORE_BLOCK_SPENDS.bits()
         == 1u64 << PersistenceCapabilities::HIGHEST_DECLARED_BIT,
     "HIGHEST_DECLARED_BIT must name the highest declared capability bit"
 );
@@ -393,6 +404,7 @@ mod tests {
             PersistenceCapabilities::ASSET_LOCK_PLATFORM_ADDRESS_RECIPIENTS.bits(),
             0x80000
         );
+        assert_eq!(PersistenceCapabilities::CORE_BLOCK_SPENDS.bits(), 0x100000);
         assert_eq!(PersistenceCapabilities::WALLET_DRAIN.bits(), 0x2285);
         assert_eq!(
             PersistenceCapabilities::ASSET_LOCK_RECONCILIATION.bits(),

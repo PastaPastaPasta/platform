@@ -8,7 +8,7 @@ use rusqlite::OptionalExtension;
 
 use crate::sqlite::config::LoadPolicy;
 use crate::sqlite::error::WalletStorageError;
-use crate::sqlite::schema::core_dismissed_txids;
+use crate::sqlite::schema::{core_block_spends, core_dismissed_txids};
 use refinery_core::error::WrapMigrationError;
 
 mod legacy_v008;
@@ -69,6 +69,10 @@ fn run_with_runner(
         .tx
         .execute_batch(core_dismissed_txids::CREATE_TABLE_SQL)
         .migration_err("create the dismissed transactions table", None)?;
+    driver
+        .tx
+        .execute_batch(core_block_spends::CREATE_TABLES_SQL)
+        .migration_err("create the block spend tables", None)?;
     driver
         .tx
         .commit()
