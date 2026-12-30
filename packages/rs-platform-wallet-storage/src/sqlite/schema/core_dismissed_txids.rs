@@ -9,7 +9,6 @@
 
 use std::collections::{HashSet, VecDeque};
 
-use dashcore::hashes::Hash;
 use rusqlite::{params, Connection, Transaction};
 
 use platform_wallet::changeset::DismissalChange;
