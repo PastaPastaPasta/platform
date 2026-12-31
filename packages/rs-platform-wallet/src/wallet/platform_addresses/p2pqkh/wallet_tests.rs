@@ -12,7 +12,7 @@ use dash_sdk::{
     platform::address_sync::AddressFunds,
     query_types::{AddressInfo, AddressInfos},
 };
-use dpp::address_funds::{AddressFundsFeeStrategyStep, AddressWitness};
+use dpp::address_funds::{AddressFundsFeeStrategyStep, AddressWitness, PlatformAddress};
 use dpp::identity::core_script::CoreScript;
 use dpp::identity::signer::Signer;
 use dpp::identity::KeyType;
@@ -20,7 +20,10 @@ use zeroize::Zeroizing;
 
 use super::{
     book::{P2pqkhAddressBook, P2pqkhAddressEntry, P2PQKH_GAP_LIMIT},
-    derivation::{P2pqkhAddressBranch, DEFAULT_P2PQKH_KEY_TYPE},
+    derivation::{
+        derive_p2pqkh_address_from_seed, P2pqkhAddressBranch, P2pqkhAddressSlot,
+        DEFAULT_P2PQKH_KEY_TYPE,
+    },
     wallet::p2pqkh_addresses_since,
 };
 use crate::{
@@ -314,6 +317,246 @@ async fn should_refuse_a_key_type_an_address_may_not_use() {
             .await,
         Err(PlatformWalletError::KeyDerivation(_))
     );
+}
+
+fn public_entry(seed: &[u8; 64], slot: P2pqkhAddressSlot) -> (P2pqkhAddressSlot, [u8; 32]) {
+    (
+        slot,
+        derive_p2pqkh_address_from_seed(seed, Network::Testnet, slot).unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn should_insert_public_entries_idempotently_and_preserve_known_balance() {
+    let (wallet, persister) = registered_wallet().await;
+    let platform = wallet.platform();
+    let held = platform.p2pqkh_addresses()[0];
+    platform
+        .reconcile_address_infos(&holds(held.address(), 10, 0), 5, "funding")
+        .await;
+    persister.take();
+    assert!(platform
+        .missing_p2pqkh_slots(DEFAULT_P2PQKH_KEY_TYPE)
+        .await
+        .unwrap()
+        .contains(&P2pqkhAddressBranch::new(0, DEFAULT_P2PQKH_KEY_TYPE).slot(20)));
+
+    let repeated = platform
+        .record_p2pqkh_addresses([public_entry(&seed(), held.slot)])
+        .await
+        .unwrap();
+    assert!(repeated.is_empty());
+    assert_eq!(platform.p2pqkh_balance().proven, 10);
+    assert!(platform
+        .p2pqkh_addresses()
+        .iter()
+        .find(|record| record.slot == held.slot)
+        .unwrap()
+        .is_used());
+    assert!(persister.take().is_empty());
+}
+
+#[tokio::test]
+async fn should_insert_the_same_public_addresses_that_seed_derivation_makes() {
+    let (derived_wallet, _persister) = registered_wallet().await;
+    let derived_platform = derived_wallet.platform();
+    let key_type = DEFAULT_P2PQKH_KEY_TYPE;
+    let derived = derived_platform
+        .derive_p2pqkh_addresses(&seed(), key_type)
+        .await
+        .unwrap();
+    assert!(!derived_platform
+        .derive_p2pqkh_addresses(&seed(), KeyType::SLH_DSA_SHA2_128S)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let (inserted_wallet, _persister) = registered_wallet().await;
+    let inserted_platform = inserted_wallet.platform();
+    let entries = derived.iter().map(|record| (record.slot, record.hash));
+    let inserted = inserted_platform
+        .record_p2pqkh_addresses(entries)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        inserted
+            .iter()
+            .map(|record| (record.slot, record.hash))
+            .collect::<Vec<_>>(),
+        derived
+            .iter()
+            .map(|record| (record.slot, record.hash))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn should_reject_a_conflict_or_out_of_range_slot_as_one_batch() {
+    let (wallet, persister) = registered_wallet().await;
+    let platform = wallet.platform();
+    let held = platform.p2pqkh_addresses()[0];
+    platform
+        .reconcile_address_infos(&holds(held.address(), 1, 0), 1, "funding")
+        .await;
+    persister.take();
+    let slot = P2pqkhAddressBranch::new(0, DEFAULT_P2PQKH_KEY_TYPE).slot(20);
+    let valid = public_entry(&seed(), slot);
+    let wrong_hash = (slot, [9; 32]);
+    let before = platform.p2pqkh_addresses();
+    persister.take();
+
+    assert_matches!(
+        platform.record_p2pqkh_addresses([valid, wrong_hash]).await,
+        Err(PlatformWalletError::AddressOperation(_))
+    );
+    assert_eq!(platform.p2pqkh_addresses(), before);
+    assert!(persister.take().is_empty());
+
+    platform.record_p2pqkh_addresses([valid]).await.unwrap();
+    let conflicting = public_entry(&[9; 64], slot);
+    assert_ne!(conflicting.1, valid.1);
+    assert_matches!(
+        platform.record_p2pqkh_addresses([conflicting]).await,
+        Err(PlatformWalletError::AddressOperation(_))
+    );
+
+    let outside_range = public_entry(
+        &seed(),
+        P2pqkhAddressBranch::new(0, DEFAULT_P2PQKH_KEY_TYPE).slot(1000),
+    );
+    assert_matches!(
+        platform.record_p2pqkh_addresses([outside_range]).await,
+        Err(PlatformWalletError::AddressOperation(_))
+    );
+
+    let foreign = public_entry(
+        &seed(),
+        P2pqkhAddressBranch::new(99, DEFAULT_P2PQKH_KEY_TYPE).slot(0),
+    );
+    assert_matches!(
+        platform.record_p2pqkh_addresses([foreign]).await,
+        Err(PlatformWalletError::AddressOperation(_))
+    );
+
+    let second_slot = P2pqkhAddressBranch::new(0, DEFAULT_P2PQKH_KEY_TYPE).slot(21);
+    let duplicate_hash = (second_slot, valid.1);
+    assert_matches!(
+        platform.record_p2pqkh_addresses([duplicate_hash]).await,
+        Err(PlatformWalletError::AddressOperation(_))
+    );
+
+    let (wallet, _persister) = registered_wallet().await;
+    let platform = wallet.platform();
+    platform
+        .derive_p2pqkh_addresses(&seed(), KeyType::SLH_DSA_SHA2_128S)
+        .await
+        .unwrap();
+    let held = platform.p2pqkh_addresses()[0];
+    platform
+        .reconcile_address_infos(&holds(held.address(), 1, 0), 1, "funding")
+        .await;
+    let missing = platform
+        .missing_p2pqkh_slots(DEFAULT_P2PQKH_KEY_TYPE)
+        .await
+        .unwrap();
+    assert!(!missing.is_empty());
+    let entries = missing.iter().map(|slot| public_entry(&seed(), *slot));
+    platform.record_p2pqkh_addresses(entries).await.unwrap();
+    assert!(platform
+        .missing_p2pqkh_slots(DEFAULT_P2PQKH_KEY_TYPE)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn should_leave_the_book_unchanged_when_recording_fails_to_store() {
+    let persister = RecordingPersister::default();
+    let (wallet, persister) = registered_wallet_on(persister).await;
+    let platform = wallet.platform();
+    let held = platform.p2pqkh_addresses()[0];
+    platform
+        .reconcile_address_infos(&holds(held.address(), 1, 0), 1, "funding")
+        .await;
+    persister.take();
+    let slot = P2pqkhAddressBranch::new(0, DEFAULT_P2PQKH_KEY_TYPE).slot(20);
+    let entry = public_entry(&seed(), slot);
+    let before = platform.p2pqkh_addresses();
+    persister.refuse_stores(true);
+
+    assert_matches!(
+        platform.record_p2pqkh_addresses([entry]).await,
+        Err(PlatformWalletError::PersisterStore(_))
+    );
+    assert_eq!(platform.p2pqkh_addresses(), before);
+    persister.refuse_stores(false);
+    platform.record_p2pqkh_addresses([entry]).await.unwrap();
+    assert!(platform
+        .p2pqkh_addresses()
+        .iter()
+        .any(|record| record.slot == slot));
+}
+
+#[tokio::test]
+async fn should_extend_the_missing_range_after_a_recorded_address_is_used() {
+    let (wallet, _persister) = registered_wallet().await;
+    let platform = wallet.platform();
+    let first = platform.p2pqkh_addresses()[0];
+    platform
+        .reconcile_address_infos(&holds(first.address(), 1, 0), 1, "first")
+        .await;
+    let slot20 = P2pqkhAddressBranch::new(0, DEFAULT_P2PQKH_KEY_TYPE).slot(20);
+    platform
+        .record_p2pqkh_addresses([public_entry(&seed(), slot20)])
+        .await
+        .unwrap();
+    assert!(!platform
+        .missing_p2pqkh_slots(DEFAULT_P2PQKH_KEY_TYPE)
+        .await
+        .unwrap()
+        .contains(&slot20));
+    let address20 = PlatformAddress::P2pqkh(public_entry(&seed(), slot20).1);
+    platform
+        .reconcile_address_infos(&holds(address20, 1, 0), 2, "second")
+        .await;
+    let missing = platform
+        .missing_p2pqkh_slots(DEFAULT_P2PQKH_KEY_TYPE)
+        .await
+        .unwrap();
+    assert!(!missing.contains(&slot20));
+    assert!(missing.contains(&P2pqkhAddressBranch::new(0, DEFAULT_P2PQKH_KEY_TYPE).slot(21)));
+}
+
+#[tokio::test]
+async fn should_persist_public_entries_as_a_whole_batch_for_a_restart() {
+    let (wallet, persister) = registered_wallet().await;
+    let platform = wallet.platform();
+    let held = platform.p2pqkh_addresses()[0];
+    platform
+        .reconcile_address_infos(&holds(held.address(), 1, 0), 1, "funding")
+        .await;
+    persister.take();
+    let slot = P2pqkhAddressBranch::new(0, DEFAULT_P2PQKH_KEY_TYPE).slot(20);
+    let entry = public_entry(&seed(), slot);
+    platform.record_p2pqkh_addresses([entry]).await.unwrap();
+    let stored = persister.take();
+
+    let sdk = dash_sdk::Sdk::new_mock();
+    let (wallet, _persister) = registered_wallet_with(sdk, RecordingPersister::default()).await;
+    let platform = wallet.platform();
+    platform
+        .initialize_from_persisted(PlatformAddressSyncStartState {
+            p2pqkh: stored_book(&stored),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(platform.holds_p2pqkh_address(&PlatformAddress::P2pqkh(entry.1)));
+    assert!(platform
+        .p2pqkh_addresses()
+        .iter()
+        .any(|record| record.slot == slot));
 }
 
 #[tokio::test]

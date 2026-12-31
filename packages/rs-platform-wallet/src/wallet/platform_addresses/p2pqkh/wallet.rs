@@ -18,7 +18,8 @@ use zeroize::Zeroizing;
 
 use super::book::{P2pqkhAddressBook, P2pqkhAddressEntry, P2pqkhAddressRecord, P2pqkhBalance};
 use super::derivation::{
-    seed_derives_platform_payment_account, P2pqkhAddressBranch, P2pqkhAddressHash, P2PQKH_KEY_CLASS,
+    seed_derives_platform_payment_account, P2pqkhAddressBranch, P2pqkhAddressHash,
+    P2pqkhAddressSlot, P2PQKH_KEY_CLASS,
 };
 use super::signer::{HeldP2pqkhAddresses, P2pqkhSeedSigner, WithP2pqkhSigner};
 use crate::changeset::{Merge, PlatformAddressChangeSet};
@@ -450,6 +451,114 @@ impl PlatformAddressWallet {
             .sum())
     }
 
+    /// The slots this wallet should derive for `key_type` and does not hold yet.
+    pub async fn missing_p2pqkh_slots(
+        &self,
+        key_type: KeyType,
+    ) -> WalletResult<Vec<P2pqkhAddressSlot>> {
+        self.require_p2pqkh_address_storage()?;
+        if !AddressPublicKey::is_allowed_key_type(key_type) {
+            return Err(PlatformWalletError::KeyDerivation(format!(
+                "{key_type} is not a key type a P2PQKH address may use"
+            )));
+        }
+        let (_, accounts) = self.platform_payment_accounts().await?;
+        self.require_a_platform_payment_account(&accounts)?;
+        let branches = self.p2pqkh_branches(key_type, &accounts);
+        let book = self.p2pqkh_book();
+        Ok(branches
+            .iter()
+            .flat_map(|branch| {
+                book.missing_indexes(*branch)
+                    .into_iter()
+                    .map(|index| branch.slot(index))
+            })
+            .collect())
+    }
+
+    /// Records P2PQKH addresses derived outside platform-wallet.
+    ///
+    /// The caller vouches that each hash was derived from this wallet's seed at its slot. The
+    /// library cannot verify that claim without the seed, and credits sent to a wrong hash cannot
+    /// be spent by this wallet. Entries are validated against this wallet's payment-account
+    /// branches and current derivation search range, checked against the existing address book,
+    /// persisted, and then made visible to the wallet. A failed store leaves the in-memory book
+    /// unchanged. Repeating an existing entry is an idempotent no-op.
+    pub async fn record_p2pqkh_addresses(
+        &self,
+        entries: impl IntoIterator<Item = (P2pqkhAddressSlot, P2pqkhAddressHash)>,
+    ) -> WalletResult<Vec<P2pqkhAddressRecord>> {
+        let entries: Vec<_> = entries.into_iter().collect();
+        self.store_p2pqkh_addresses(entries).await
+    }
+
+    async fn store_p2pqkh_addresses(
+        &self,
+        entries: Vec<(P2pqkhAddressSlot, P2pqkhAddressHash)>,
+    ) -> WalletResult<Vec<P2pqkhAddressRecord>> {
+        self.require_p2pqkh_address_storage()?;
+        let (_, accounts) = self.platform_payment_accounts().await?;
+        self.require_a_platform_payment_account(&accounts)?;
+        let account_indexes: BTreeSet<u32> = accounts.iter().map(|(index, _)| *index).collect();
+        let mut checked = self.p2pqkh_book().clone();
+        let mut records = Vec::with_capacity(entries.len());
+        for (slot, hash) in entries {
+            if !account_indexes.contains(&slot.branch.account_index)
+                || slot.branch.key_class != P2PQKH_KEY_CLASS
+                || !AddressPublicKey::is_allowed_key_type(slot.branch.key_type)
+            {
+                return Err(PlatformWalletError::AddressOperation(format!(
+                    "P2PQKH slot {:?} is not a payment-account branch of this wallet",
+                    slot
+                )));
+            }
+            if checked.hash_at(slot).is_none()
+                && !checked
+                    .missing_indexes(slot.branch)
+                    .contains(&slot.address_index)
+            {
+                return Err(PlatformWalletError::AddressOperation(format!(
+                    "P2PQKH slot {:?} is outside this wallet's derivation search range",
+                    slot
+                )));
+            }
+            if checked.insert_derived(slot, hash)? {
+                records.push(P2pqkhAddressRecord {
+                    slot,
+                    hash,
+                    funds: None,
+                    used: false,
+                });
+            }
+        }
+        if records.is_empty() {
+            return Ok(records);
+        }
+        let changeset = PlatformAddressChangeSet {
+            p2pqkh_addresses: records
+                .iter()
+                .map(|record| P2pqkhAddressEntry {
+                    wallet_id: self.wallet_id,
+                    slot: record.slot,
+                    hash: record.hash,
+                    funds: None,
+                    used: false,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let state = self.ledger.read().await?;
+        self.store_registered(&state, |persister| persister.store(changeset.into()))
+            .map_err(|_| PlatformWalletError::WalletNotFound(hex::encode(self.wallet_id)))?
+            .map_err(PlatformWalletError::from_store_failure)?;
+        drop(state);
+        let mut book = self.p2pqkh_book_mut();
+        for record in &records {
+            book.insert_derived(record.slot, record.hash)?;
+        }
+        Ok(records)
+    }
+
     /// Derives, from the wallet's BIP39 `seed`, the `P2pqkh` addresses of `key_type` the
     /// wallet should hold and does not, records them and returns them: in each platform
     /// payment account, every address up to the gap limit past the highest used one. A branch
@@ -495,52 +604,17 @@ impl PlatformAddressWallet {
         let (network, accounts) = self.platform_payment_accounts().await?;
         self.refuse_a_seed_of_another_wallet(seed, network, &accounts)?;
 
-        let branches = self.p2pqkh_branches(key_type, &accounts);
-        // Read the book, derive with no lock held, then write: key generation is the slow
-        // part, and a reconciliation that ends meanwhile must not wait for it.
-        let book: P2pqkhAddressBook = self.p2pqkh_book().clone();
-        let derived = book.derive_missing(seed, network, &branches)?;
-
-        let mut checked = book;
-        let mut records = Vec::new();
-        for (slot, hash) in derived {
-            if checked.insert_derived(slot, hash)? {
-                records.push(P2pqkhAddressRecord {
+        let slots = self.missing_p2pqkh_slots(key_type).await?;
+        let entries = slots
+            .into_iter()
+            .map(|slot| {
+                Ok((
                     slot,
-                    hash,
-                    funds: None,
-                    used: false,
-                });
-            }
-        }
-        if records.is_empty() {
-            return Ok(records);
-        }
-
-        let changeset = PlatformAddressChangeSet {
-            p2pqkh_addresses: records
-                .iter()
-                .map(|record| P2pqkhAddressEntry {
-                    wallet_id: self.wallet_id,
-                    slot: record.slot,
-                    hash: record.hash,
-                    funds: None,
-                    used: false,
-                })
-                .collect(),
-            ..Default::default()
-        };
-        let state = self.ledger.read().await?;
-        self.store_registered(&state, |persister| persister.store(changeset.into()))
-            .map_err(|_| PlatformWalletError::WalletNotFound(hex::encode(self.wallet_id)))?
-            .map_err(PlatformWalletError::from_store_failure)?;
-        drop(state);
-
-        let mut book = self.p2pqkh_book_mut();
-        for record in &records {
-            book.insert_derived(record.slot, record.hash)?;
-        }
-        Ok(records)
+                    super::derivation::derive_p2pqkh_address_from_seed(seed, network, slot)?,
+                ))
+            })
+            .collect::<WalletResult<Vec<_>>>()?;
+        self.store_p2pqkh_addresses(entries).await
     }
 
     pub(crate) fn apply_p2pqkh_entries(&self, entries: &[P2pqkhAddressEntry]) -> usize {
