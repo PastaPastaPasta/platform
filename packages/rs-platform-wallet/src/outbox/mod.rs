@@ -36,6 +36,7 @@ mod tests;
 pub mod view;
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -383,6 +384,8 @@ pub(crate) struct Outbox {
     /// with nothing to show by what, in seconds since the Unix epoch
     /// ([`resolve::ATTRIBUTION_RECHECK_GAP`]).
     first_found_consumed: Mutex<HashMap<OperationId, u64>>,
+    /// See [`Self::leave_resends_to_the_host`].
+    host_resends: AtomicBool,
 }
 
 impl Outbox {
@@ -399,6 +402,24 @@ impl Outbox {
             unwithdrawn: Unwithdrawn::default(),
             nonce_offered: Mutex::default(),
             first_found_consumed: Mutex::default(),
+            host_resends: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether the bytes of an operation are sent again only when the host asks for that operation
+    /// again ([`Self::unasked`]).
+    pub(crate) fn leave_resends_to_the_host(&self, leave: bool) {
+        self.host_resends.store(leave, Ordering::Release);
+    }
+
+    /// `policy` for an operation the host did not ask for: with no send while it decides them.
+    pub(crate) fn unasked(&self, policy: &ResumePolicy) -> ResumePolicy {
+        match self.host_resends.load(Ordering::Acquire) {
+            true => ResumePolicy {
+                max_rebroadcasts: 0,
+                ..*policy
+            },
+            false => *policy,
         }
     }
 

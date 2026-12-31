@@ -250,6 +250,14 @@ impl<P: PlatformWalletPersistence + 'static> PlatformWalletManager<P> {
         }
     }
 
+    /// Leave it to the host whether an operation without a known outcome is sent again. The
+    /// resume loop and requests for something else then only look for its outcome, and send
+    /// nothing. A resume of the asset lock that pays for it is the host asking for it again, and
+    /// sends its bytes when they are due.
+    pub fn set_host_resends_pending_operations(&self, resends: bool) {
+        self.outbox.leave_resends_to_the_host(resends);
+    }
+
     /// Where this manager keeps its pending operations.
     pub fn pending_operation_store_status(&self) -> PendingOperationStoreStatus {
         self.outbox.store_status()

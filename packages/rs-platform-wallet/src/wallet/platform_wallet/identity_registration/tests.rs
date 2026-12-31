@@ -705,6 +705,36 @@ async fn should_refuse_a_resume_while_the_registration_it_would_repeat_may_still
     assert_eq!((kept.id, kept.attempts.len()), (sent.id, 1));
 }
 
+/// While the host decides what is sent again, the resume loop sends nothing, however long the bytes
+/// are due. The host resuming the lock asks for the registration again, which sends them.
+#[tokio::test(flavor = "multi_thread")]
+async fn should_send_an_open_registration_again_only_for_a_host_that_resumes_its_lock() {
+    let fixture = Fixture::new().await;
+    let sent = fixture.sent().await;
+    let outbox = fixture.wallet.outbox();
+    outbox.leave_resends_to_the_host(true);
+    outbox.store().note_rebroadcast(sent.id, 0).unwrap();
+    let reads = || ScriptedReads::answering(still_possible()).of(&sent);
+    let times_sent_again = || fixture.wallet.stored_operation(sent.id).rebroadcasts;
+
+    let policy = crate::outbox::policy::ResumePolicy::DEFAULT;
+    let schedule = crate::outbox::policy::ResumeSchedule::looking_at_once();
+    let now = crate::outbox::now();
+    let open = fixture
+        .wallet
+        .settle_due_operations_from(&reads(), &policy, &schedule, now)
+        .await;
+    assert_eq!(open, Some(vec![sent.id]));
+    assert_eq!(times_sent_again(), 1);
+
+    let signer = MismatchedStoredKeys::holding_every_key();
+    fixture
+        .register_from(&reads(), &signer, None)
+        .await
+        .unwrap_err();
+    assert_eq!(times_sent_again(), 2);
+}
+
 /// Another registration, paid by another lock, holds the wallet's one place for a registration,
 /// and turns out to have executed: the host is told once, and the lock it paid for stays.
 #[tokio::test(flavor = "multi_thread")]

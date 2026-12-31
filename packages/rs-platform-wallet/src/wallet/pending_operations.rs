@@ -134,11 +134,9 @@ impl PlatformWallet {
                 earlier.push((record.id, same_request));
             }
         }
+        let policy = self.outbox().unasked(&ResumePolicy::DEFAULT);
         for (id, same_request) in earlier {
-            match self
-                .settle(source, id, &ResumePolicy::DEFAULT, now())
-                .await?
-            {
+            match self.settle(source, id, &policy, now()).await? {
                 Settled::Closed(OperationState::Landed { .. }) if same_request => {
                     return Err(PlatformWalletError::EarlierOperationExecuted {
                         operation: id.to_string(),
@@ -405,7 +403,8 @@ impl PlatformWallet {
                 still_open.push(record.id);
                 continue;
             }
-            match self.settle(source, record.id, policy, now).await {
+            let unasked = self.outbox().unasked(policy);
+            match self.settle(source, record.id, &unasked, now).await {
                 Ok(Settled::Closed(_) | Settled::Gone) => schedule.forget(record.id),
                 Ok(Settled::Open) => {
                     schedule.looked(policy, record.id, now);

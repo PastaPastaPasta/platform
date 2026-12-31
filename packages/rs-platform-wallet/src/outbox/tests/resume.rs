@@ -432,6 +432,32 @@ async fn should_stop_sending_at_the_limit_and_keep_looking_and_holding() {
     assert!(fixture.gate_is_free());
 }
 
+/// A host that sends operations again itself: the loop sends nothing, however long the bytes are
+/// due, and still closes the operation once a proved read decides it.
+#[tokio::test(flavor = "multi_thread")]
+async fn should_only_look_for_an_operation_the_host_sends_again() {
+    for host_resends in [true, false] {
+        let fixture = Fixture::in_memory().await;
+        fixture
+            .manager
+            .set_host_resends_pending_operations(host_resends);
+        let id = fixture.dispatched();
+
+        fixture
+            .pass(&Reads::still_possible(), SENT_AT + 1_000_000)
+            .await;
+
+        let record = stored(fixture.store(), id);
+        assert_eq!(record.rebroadcasts, u32::from(!host_resends));
+        assert_eq!(record.state, OperationState::Dispatched);
+
+        fixture
+            .pass(&Reads::in_block(77, 0), SENT_AT + 2_000_000)
+            .await;
+        assert_eq!(stored(fixture.store(), id).state, LANDED);
+    }
+}
+
 /// One attempt failed and paid for it, and another may still execute: the
 /// loop sends nothing more, however much later it runs, keeps looking, and
 /// shows the operation as sent and stalled with the failure it knows of,
