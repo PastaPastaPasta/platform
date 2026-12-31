@@ -5343,6 +5343,29 @@ async fn should_fail_a_pending_spend_nothing_resolves_and_tell_the_host_without_
     }
 }
 
+#[tokio::test]
+async fn should_leave_a_pending_spend_to_a_host_that_judges_its_own() {
+    let dir = temp_dir("host_judged_pending_spend");
+    let (coordinator, host, id, keys, row) =
+        coordinator_with_left_pending_spend(&dir, ShieldedActivityKind::ShieldedSpend).await;
+
+    coordinator.set_host_judges_pending_spends(true);
+    end_completed_pass(&coordinator, id, keys.clone()).await;
+    assert_eq!(
+        row_status(&coordinator, id, &row.id).await,
+        ShieldedActivityStatus::Pending
+    );
+    assert!(host_statuses(&host, id, &row.id).is_empty());
+
+    coordinator.set_host_judges_pending_spends(false);
+    end_completed_pass(&coordinator, id, keys).await;
+    assert_eq!(
+        host_statuses(&host, id, &row.id),
+        vec![ShieldedActivityStatus::Failed]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A purge or re-key that lands after a pass took its epoch watch and before its sweep keeps
 /// the account out of that sweep: none of the old account's rows is failed or handed to the
 /// (replacement) persister. A watch taken after the purge fails the row as usual.

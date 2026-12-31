@@ -175,6 +175,8 @@ pub struct NetworkShieldedCoordinator {
     dispatch: OnceLock<Arc<dyn ShieldedDispatch>>,
     /// See [`Self::set_pass_evidence_wanted`].
     pass_evidence_wanted: AtomicBool,
+    /// See [`Self::set_host_judges_pending_spends`].
+    host_judges_pending_spends: AtomicBool,
     /// See [`Self::set_host_heightless_spends`].
     host_heightless: std::sync::Mutex<Arc<Vec<HostHeightlessSpend>>>,
     /// Read it through [`Self::completed_pass`], which drops one the store has moved past.
@@ -403,6 +405,7 @@ impl NetworkShieldedCoordinator {
             failing_derivations: std::sync::Mutex::new(BTreeSet::new()),
             dispatch: OnceLock::new(),
             pass_evidence_wanted: AtomicBool::new(false),
+            host_judges_pending_spends: AtomicBool::new(false),
             host_heightless: std::sync::Mutex::new(Arc::default()),
             completed_pass: std::sync::Mutex::new(None),
         }
@@ -418,6 +421,14 @@ impl NetworkShieldedCoordinator {
 
     fn pass_evidence_wanted(&self) -> bool {
         self.pass_evidence_wanted.load(Ordering::Acquire)
+    }
+
+    /// Leave a pending spend that nothing here can resolve Pending, instead of failing it at the
+    /// end of a pass. For a host that journals its own spends and does not store the scan's
+    /// notes: its rows and this store alone do not prove that such a spend never executed.
+    pub fn set_host_judges_pending_spends(&self, judges: bool) {
+        self.host_judges_pending_spends
+            .store(judges, Ordering::Release);
     }
 
     /// The host's held spends whose anchors' heights it does not know, replacing those set before.
@@ -3095,7 +3106,8 @@ impl NetworkShieldedCoordinator {
     /// the old account's state under `fan_out`, lands either before the sweep reads (the account
     /// is skipped) or after its last delivery (the old account's row reaches the old persister).
     ///
-    /// Skipped: a wallet with a damaged record not loaded (it may be that row's), a token pool
+    /// Skipped: every row while the host judges them ([`Self::set_host_judges_pending_spends`]),
+    /// a wallet with a damaged record not loaded (it may be that row's), a token pool
     /// spend (its token note sweep settles it), a row with no spent note (a shield or
     /// ShieldFromIdentity, never a note spend), and a scan-derived row (never Pending).
     async fn fail_unresolvable_pending_spends(
@@ -3104,6 +3116,9 @@ impl NetworkShieldedCoordinator {
         subwallets: &[(SubwalletId, AccountViewingKeys)],
         covered_height: Option<u64>,
     ) {
+        if self.host_judges_pending_spends.load(Ordering::Acquire) {
+            return;
+        }
         let delivery = self.pass_delivery(epoch).await;
         self.redeliver_failed_rows(&delivery).await;
         for (id, _) in subwallets {
