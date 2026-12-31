@@ -1790,7 +1790,7 @@ dependencies = [
 [[package]]
 name = "dash-network"
 version = "0.48.0"
-source = "git+https://github.com/PastaPastaPasta/rust-dashcore?rev=dd6a3bb18e9fcedaabec4a618896f2075884b121#dd6a3bb18e9fcedaabec4a618896f2075884b121"
+source = "git+https://github.com/PastaPastaPasta/rust-dashcore?rev=5bfa4d7479979b7ac8d621087d0f05447e955672#5bfa4d7479979b7ac8d621087d0f05447e955672"
 dependencies = [
  "dash-params",
  "grovedb-bincode",
@@ -1801,7 +1801,7 @@ dependencies = [
 [[package]]
 name = "dash-network-seeds"
 version = "0.48.0"
-source = "git+https://github.com/PastaPastaPasta/rust-dashcore?rev=dd6a3bb18e9fcedaabec4a618896f2075884b121#dd6a3bb18e9fcedaabec4a618896f2075884b121"
+source = "git+https://github.com/PastaPastaPasta/rust-dashcore?rev=5bfa4d7479979b7ac8d621087d0f05447e955672#5bfa4d7479979b7ac8d621087d0f05447e955672"
 dependencies = [
  "dash-network",
 ]
@@ -1982,7 +1982,7 @@ dependencies = [
 [[package]]
 name = "dash-spv"
 version = "0.48.0"
-source = "git+https://github.com/PastaPastaPasta/rust-dashcore?rev=dd6a3bb18e9fcedaabec4a618896f2075884b121#dd6a3bb18e9fcedaabec4a618896f2075884b121"
+source = "git+https://github.com/PastaPastaPasta/rust-dashcore?rev=5bfa4d7479979b7ac8d621087d0f05447e955672#5bfa4d7479979b7ac8d621087d0f05447e955672"
 dependencies = [
  "async-trait",
  "bip324",
@@ -2030,7 +2030,7 @@ dependencies = [
 [[package]]
 name = "dashcore"
 version = "0.48.0"
-source = "git+https://github.com/PastaPastaPasta/rust-dashcore?rev=dd6a3bb18e9fcedaabec4a618896f2075884b121#dd6a3bb18e9fcedaabec4a618896f2075884b121"
+source = "git+https://github.com/PastaPastaPasta/rust-dashcore?rev=5bfa4d7479979b7ac8d621087d0f05447e955672#5bfa4d7479979b7ac8d621087d0f05447e955672"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2057,7 +2057,7 @@ dependencies = [
 [[package]]
 name = "dashcore-crypto"
 version = "0.48.0"
-source = "git+https://github.com/PastaPastaPasta/rust-dashcore?rev=dd6a3bb18e9fcedaabec4a618896f2075884b121#dd6a3bb18e9fcedaabec4a618896f2075884b121"
+source = "git+https://github.com/PastaPastaPasta/rust-dashcore?rev=5bfa4d7479979b7ac8d621087d0f05447e955672#5bfa4d7479979b7ac8d621087d0f05447e955672"
 dependencies = [
  "base58ck",
  "bitcoin-crypto",
@@ -2084,12 +2084,12 @@ dependencies = [
 [[package]]
 name = "dashcore-private"
 version = "0.48.0"
-source = "git+https://github.com/PastaPastaPasta/rust-dashcore?rev=dd6a3bb18e9fcedaabec4a618896f2075884b121#dd6a3bb18e9fcedaabec4a618896f2075884b121"
+source = "git+https://github.com/PastaPastaPasta/rust-dashcore?rev=5bfa4d7479979b7ac8d621087d0f05447e955672#5bfa4d7479979b7ac8d621087d0f05447e955672"
 
 [[package]]
 name = "dashcore-rpc"
 version = "0.48.0"
-source = "git+https://github.com/PastaPastaPasta/rust-dashcore?rev=dd6a3bb18e9fcedaabec4a618896f2075884b121#dd6a3bb18e9fcedaabec4a618896f2075884b121"
+source = "git+https://github.com/PastaPastaPasta/rust-dashcore?rev=5bfa4d7479979b7ac8d621087d0f05447e955672#5bfa4d7479979b7ac8d621087d0f05447e955672"
 dependencies = [
  "dashcore",
  "dashcore-rpc-json",
@@ -2105,7 +2105,7 @@ dependencies = [
 [[package]]
 name = "dashcore-rpc-json"
 version = "0.48.0"
-source = "git+https://github.com/PastaPastaPasta/rust-dashcore?rev=dd6a3bb18e9fcedaabec4a618896f2075884b121#dd6a3bb18e9fcedaabec4a618896f2075884b121"
+source = "git+https://github.com/PastaPastaPasta/rust-dashcore?rev=5bfa4d7479979b7ac8d621087d0f05447e955672#5bfa4d7479979b7ac8d621087d0f05447e955672"
 dependencies = [
  "dashcore",
  "grovedb-bincode",
@@ -2120,7 +2120,7 @@ dependencies = [
 [[package]]
 name = "dashcore_hashes"
 version = "0.48.0"
-source = "git+https://github.com/PastaPastaPasta/rust-dashcore?rev=dd6a3bb18e9fcedaabec4a618896f2075884b121#dd6a3bb18e9fcedaabec4a618896f2075884b121"
+source = "git+https://github.com/PastaPastaPasta/rust-dashcore?rev=5bfa4d7479979b7ac8d621087d0f05447e955672#5bfa4d7479979b7ac8d621087d0f05447e955672"
 dependencies = [
  "bitcoin_hashes 1.2.0",
  "dash-pow",
@@ -3327,7 +3327,7 @@ dependencies = [
 [[package]]
 name = "git-state"
 version = "0.48.0"
-source = "git+https://github.com/PastaPastaPasta/rust-dashcore?rev=dd6a3bb18e9fcedaabec4a618896f2075884b121#dd6a3bb18e9fcedaabec4a618896f2075884b121"
+source = "git+https://github.com/PastaPastaPasta/rust-dashcore?rev=5bfa4d7479979b7ac8d621087d0f05447e955672#5bfa4d7479979b7ac8d621087d0f05447e955672"
 
 [[package]]
 name = "glob"
@@ -4617,7 +4617,7 @@ dependencies = [
 [[package]]
 name = "key-wallet"
 version = "0.48.0"
-source = "git+https://github.com/PastaPastaPasta/rust-dashcore?rev=dd6a3bb18e9fcedaabec4a618896f2075884b121#dd6a3bb18e9fcedaabec4a618896f2075884b121"
+source = "git+https://github.com/PastaPastaPasta/rust-dashcore?rev=5bfa4d7479979b7ac8d621087d0f05447e955672#5bfa4d7479979b7ac8d621087d0f05447e955672"
 dependencies = [
  "async-trait",
  "bip39 3.0.0",
@@ -4639,7 +4639,7 @@ dependencies = [
 [[package]]
 name = "key-wallet-manager"
 version = "0.48.0"
-source = "git+https://github.com/PastaPastaPasta/rust-dashcore?rev=dd6a3bb18e9fcedaabec4a618896f2075884b121#dd6a3bb18e9fcedaabec4a618896f2075884b121"
+source = "git+https://github.com/PastaPastaPasta/rust-dashcore?rev=5bfa4d7479979b7ac8d621087d0f05447e955672#5bfa4d7479979b7ac8d621087d0f05447e955672"
 dependencies = [
  "async-trait",
  "dashcore",
