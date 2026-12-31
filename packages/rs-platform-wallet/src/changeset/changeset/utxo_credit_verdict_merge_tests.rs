@@ -215,3 +215,38 @@ fn merge_keeps_older_verdicts_of_outpoints_the_newer_changeset_does_not_credit()
     );
     assert_eq!(older.new_utxos.len(), 1);
 }
+
+/// A merge keeps a coin credited again as one, unless either side delivered it with a transaction
+/// new to the wallet.
+#[test]
+fn merge_keeps_a_recredited_coin_unless_it_was_also_delivered_as_new() {
+    let coin = |byte: u8, recredited: bool| {
+        let outpoint = outpoint(byte);
+        let mut cs = CoreChangeSet::default();
+        cs.new_utxos.push(key_wallet::Utxo::new(
+            outpoint,
+            dashcore::TxOut {
+                value: 1_000,
+                script_pubkey: dashcore::Address::dummy(dashcore::Network::Testnet, 0)
+                    .script_pubkey(),
+            },
+            dashcore::Address::dummy(dashcore::Network::Testnet, 0),
+            100,
+            false,
+        ));
+        if recredited {
+            cs.recredited_outpoints.insert(outpoint);
+        }
+        cs
+    };
+    let merged = |first: bool, second: bool| {
+        let mut cs = coin(7, first);
+        cs.merge(coin(8, true));
+        cs.merge(coin(7, second));
+        cs.recredited_outpoints
+    };
+    assert_eq!(merged(true, true), [outpoint(7), outpoint(8)].into());
+    assert_eq!(merged(true, false), [outpoint(8)].into());
+    assert_eq!(merged(false, true), [outpoint(8)].into());
+    assert_eq!(merged(false, false), [outpoint(8)].into());
+}

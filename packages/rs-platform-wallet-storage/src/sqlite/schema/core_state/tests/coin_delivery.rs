@@ -9,9 +9,11 @@ fn store(conn: &mut Connection, wallet_id: &[u8; 32], cs: &CoreChangeSet) {
     tx.commit().unwrap();
 }
 
+/// The coin credited again by a block the wallet had before.
 fn delivery(coin: &Utxo) -> CoreChangeSet {
     CoreChangeSet {
         new_utxos: vec![coin.clone()],
+        recredited_outpoints: [coin.outpoint].into(),
         ..Default::default()
     }
 }
@@ -122,4 +124,26 @@ fn a_coin_held_for_a_stored_winner_stays_spent_when_delivered_again() {
     store(&mut conn, &wallet_id, &delivery(&coin));
     assert!(stored_spent(&conn, &wallet_id, &coin));
     assert!(!loads_unspent(&conn, &wallet_id));
+}
+
+/// A coin the wallet takes in with a transaction new to it is the wallet's word: the payment that
+/// spent it can have lost since.
+#[test]
+fn a_coin_delivered_with_a_new_transaction_follows_the_wallet() {
+    let wallet_id = [0x4F; 32];
+    let mut conn = wallet_db(&wallet_id);
+    let coin = coin(0x8B);
+    let payment = spend(&[coin.outpoint], TransactionContext::Mempool);
+    let cs = CoreChangeSet {
+        spent_utxos: vec![coin.clone()],
+        ..round(vec![payment], vec![coin.clone()])
+    };
+    store(&mut conn, &wallet_id, &cs);
+    assert!(stored_spent(&conn, &wallet_id, &coin));
+
+    store(&mut conn, &wallet_id, &delivery(&coin));
+    assert!(stored_spent(&conn, &wallet_id, &coin), "credited again");
+    store(&mut conn, &wallet_id, &round(vec![], vec![coin.clone()]));
+    assert!(!stored_spent(&conn, &wallet_id, &coin));
+    assert!(loads_unspent(&conn, &wallet_id));
 }

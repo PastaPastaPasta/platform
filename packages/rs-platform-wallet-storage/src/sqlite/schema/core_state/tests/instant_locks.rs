@@ -131,6 +131,41 @@ fn should_read_a_record_as_locked_with_its_lock_stored_in_either_order() {
     }
 }
 
+/// A lock can be stored with no record beside it: heard while its wallet was closed, or after the
+/// wallet lost sight of the payment.
+#[test]
+fn should_read_a_record_as_locked_by_a_lock_stored_without_it() {
+    let w = [0xC3u8; 32];
+    let mut conn = wallet_db(&w);
+    let record = spend(&[coin(0x05)], TransactionContext::Mempool);
+    let utxo = sample_utxo(record.txid, 0, false);
+    store(&mut conn, &w, &round(vec![record.clone()], vec![utxo]));
+    let lock = lock_of(&record);
+    let mut alone = CoreChangeSet::default();
+    alone
+        .instant_locks_for_non_final_records
+        .insert(record.txid, lock.clone());
+    store(&mut conn, &w, &alone);
+
+    assert_eq!(finality(&mut conn, &w, &record), locked_finality(&lock));
+}
+
+/// A record written locked whose lock the store does not hold is not final.
+#[test]
+fn should_read_a_record_as_unconfirmed_without_a_stored_lock() {
+    let w = [0xC7u8; 32];
+    let mut conn = wallet_db(&w);
+    let mut record = spend(&[coin(0x0C)], TransactionContext::Mempool);
+    record.context = TransactionContext::InstantSend(lock_of(&record));
+    store(&mut conn, &w, &round(vec![record.clone()], vec![]));
+
+    assert_eq!(finality(&mut conn, &w, &record), mempool_finality());
+    let written = get_stored_tx_record(&conn, &w, &record.txid, &LoadCtx::strict())
+        .unwrap()
+        .unwrap();
+    assert_eq!(written.context, record.context, "the blob stays as written");
+}
+
 #[test]
 fn should_not_trust_a_stored_lock_naming_another_transaction() {
     let w = [0xC4u8; 32];

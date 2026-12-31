@@ -1704,6 +1704,7 @@ async fn build_core_changeset(
             let mut sent: HashSet<OutPoint> = cs.new_utxos.iter().map(|u| u.outpoint).collect();
             for utxo in updated.iter().flat_map(derive_new_utxos) {
                 if held.contains(&utxo.outpoint) && sent.insert(utxo.outpoint) {
+                    cs.recredited_outpoints.insert(utxo.outpoint);
                     cs.new_utxos.push(utxo);
                 }
             }

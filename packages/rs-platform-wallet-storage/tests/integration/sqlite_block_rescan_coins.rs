@@ -789,6 +789,7 @@ async fn a_rescan_materialises_a_spent_sweep_placeholder_without_unspending_it()
             w.wallet_id,
             PlatformWalletChangeSet {
                 core: Some(CoreChangeSet {
+                    recredited_outpoints: [far_utxo.outpoint].into(),
                     new_utxos: vec![far_utxo],
                     ..Default::default()
                 }),
@@ -925,6 +926,7 @@ async fn rescan_after_the_far_coins_row_is_collected(
             w.wallet_id,
             PlatformWalletChangeSet {
                 core: Some(CoreChangeSet {
+                    recredited_outpoints: [far_utxo.outpoint].into(),
                     new_utxos: vec![far_utxo],
                     ..Default::default()
                 }),
@@ -1229,6 +1231,7 @@ async fn a_coin_given_back_is_unspent_and_stays_so_when_delivered_again() {
         assert_eq!(stored_spenders_of(&w.path, w.paying_far.txid()), 1);
         let deliver = |w: &FarCoins| {
             w.store(CoreChangeSet {
+                recredited_outpoints: [far_utxo.outpoint].into(),
                 new_utxos: vec![far_utxo.clone()],
                 ..Default::default()
             })

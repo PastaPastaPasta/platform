@@ -69,7 +69,7 @@ fn prior_record(
     wallet_id: &WalletId,
     txid: &Txid,
 ) -> Result<Option<TransactionRecord>, WalletStorageError> {
-    core_state::get_tx_record(conn, wallet_id, txid, &LoadCtx::strict())
+    core_state::get_stored_tx_record(conn, wallet_id, txid, &LoadCtx::strict())
 }
 
 /// Index raw inputs independently of when their ownership becomes known.

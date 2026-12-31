@@ -169,6 +169,7 @@ pub fn apply(
              WHERE core_transactions.record_blob IS NULL",
         )?;
         let mut utxo_stmt = tx.prepare_cached(UPSERT_UTXO_SQL)?;
+        let mut fill_stmt = tx.prepare_cached(FILL_UTXO_SQL)?;
         for utxo in &cs.new_utxos {
             let affected = height_only_stmt.execute(params![
                 wallet_id.as_slice(),
@@ -185,7 +186,11 @@ pub fn apply(
             // An output the wallet recognises without holding it is no coin to hand back: something
             // it keeps already spends it, and that spend was stored before this output.
             let uncredited = cs.utxo_credit_verdicts.contains_key(&utxo.outpoint);
-            execute_upsert_utxo(&mut utxo_stmt, wallet_id, utxo, uncredited)?;
+            let stmt = match cs.recredited_outpoints.contains(&utxo.outpoint) {
+                true => &mut fill_stmt,
+                false => &mut utxo_stmt,
+            };
+            execute_upsert_utxo(stmt, wallet_id, utxo, uncredited)?;
         }
     }
     if !cs.spent_utxos.is_empty() {
@@ -580,12 +585,23 @@ pub fn apply_truncation(
     Ok(plan.removed.into_iter().collect())
 }
 
+/// The InstantSend lock stored for `txid`, for a reader: one that names another transaction vouches
+/// for nothing here and reads as none.
 fn stored_instant_lock(
-    tx: &Transaction<'_>,
+    conn: &Connection,
     wallet_id: &WalletId,
     txid: &dashcore::Txid,
 ) -> Result<Option<dashcore::InstantLock>, WalletStorageError> {
-    let mut stmt = tx.prepare_cached(
+    let payload = stored_instant_lock_payload(conn, wallet_id, txid)?;
+    payload.map_or(Ok(None), |payload| lock_of_row(txid, &payload))
+}
+
+fn stored_instant_lock_payload(
+    conn: &Connection,
+    wallet_id: &WalletId,
+    txid: &dashcore::Txid,
+) -> Result<Option<Vec<u8>>, WalletStorageError> {
+    let mut stmt = conn.prepare_cached(
         "SELECT length(islock_blob), islock_blob FROM core_instant_locks \
          WHERE wallet_id = ?1 AND txid = ?2",
     )?;
@@ -594,13 +610,35 @@ fn stored_instant_lock(
         return Ok(None);
     };
     blob::check_size(row.get(0)?)?;
-    let lock: dashcore::InstantLock = blob::decode(&row.get::<_, Vec<u8>>(1)?)?;
+    Ok(Some(row.get(1)?))
+}
+
+fn lock_of_row(
+    txid: &dashcore::Txid,
+    payload: &[u8],
+) -> Result<Option<dashcore::InstantLock>, WalletStorageError> {
+    let lock: dashcore::InstantLock = blob::decode(payload)?;
     if lock.txid != *txid {
-        return Err(WalletStorageError::blob_decode(
-            "core_instant_locks.txid disagrees with the stored lock's txid",
-        ));
+        tracing::warn!(%txid, named = %lock.txid, "a stored InstantSend lock names another transaction; ignored");
+        return Ok(None);
     }
     Ok(Some(lock))
+}
+
+/// How final a stored transaction is, the one rule history, coin restoration and the sweep's stored
+/// claims share: a mined record stands on its block; any other is InstantSend-locked by `lock`, the
+/// one stored for it, and otherwise in the mempool, whatever context its blob was written with. A
+/// lock can be stored without the record, so the blob alone does not tell.
+fn effective_context(
+    context: &TransactionContext,
+    lock: Option<&dashcore::InstantLock>,
+) -> TransactionContext {
+    if context.block_info().is_some() {
+        return context.clone();
+    }
+    lock.map_or(TransactionContext::Mempool, |lock| {
+        TransactionContext::InstantSend(lock.clone())
+    })
 }
 
 /// Store a transaction whose block is gone as unconfirmed, with the InstantSend lock the store
@@ -625,7 +663,16 @@ fn unconfirm_transaction(
                     "core_transactions.txid disagrees with the kept record's txid",
                 ));
             }
-            record.update_context(match stored_instant_lock(tx, wallet_id, txid)? {
+            let lock = match stored_instant_lock_payload(tx, wallet_id, txid)? {
+                Some(payload) => Some(blob::decode::<dashcore::InstantLock>(&payload)?),
+                None => None,
+            };
+            if lock.as_ref().is_some_and(|lock| lock.txid != *txid) {
+                return Err(WalletStorageError::blob_decode(
+                    "core_instant_locks.txid disagrees with the stored lock's txid",
+                ));
+            }
+            record.update_context(match lock {
                 Some(lock) => TransactionContext::InstantSend(lock),
                 None => TransactionContext::Mempool,
             });
@@ -652,8 +699,9 @@ fn unconfirm_transaction(
 /// has pruned (chainlocked, under the default
 /// `keep-finalized-transactions = off`) or lost across a restart.
 ///
-/// Only NETWORK-FINAL claimants count: InstantSend-locked (settled under
-/// DIP-10 the moment the lock lands), in-block, or chainlocked. A bare
+/// Only NETWORK-FINAL claimants count, by [`effective_context`] as a load
+/// reads the row: InstantSend-locked (settled under DIP-10 the moment the
+/// lock lands), in-block, or chainlocked. A bare
 /// `Mempool` row is deliberately not settled-spend evidence, because it is
 /// the one context that can go stale forever: an evicted or abandoned
 /// mempool transaction has no removal path in this store other than a later
@@ -700,7 +748,15 @@ fn surviving_stored_input_claims(
             return Ok(());
         }
         let record = row.decode()?;
-        if matches!(record.context, TransactionContext::Mempool) {
+        // Only an unmined record needs its lock row, so a mined one's is never read.
+        let lock = match record.block_info() {
+            Some(_) => None,
+            None => stored_instant_lock(tx, wallet_id, &row.txid)?,
+        };
+        if matches!(
+            effective_context(&record.context, lock.as_ref()),
+            TransactionContext::Mempool
+        ) {
             return Ok(());
         }
         claims.extend(
@@ -1040,24 +1096,34 @@ fn apply_sweep(
     Ok(())
 }
 
-/// A delivery never clears a spent mark: the wallet can hand over a coin whose spend it forgot, and
-/// a release or a fork is what gives a coin back. The one mark it clears is that of a coin held for
-/// a transaction the store has no record of (`spent_in_txid`), where the wallet's word is the later
-/// one. A new row is spent when a stored transaction spends the coin.
 const UPSERT_UTXO_SQL: &str = "INSERT INTO core_utxos \
         (wallet_id, outpoint, value, script, spent) \
-     VALUES (?1, ?2, ?3, ?4, ?5 OR EXISTS (SELECT 1 FROM core_transaction_inputs i \
-        WHERE i.wallet_id = ?1 AND i.outpoint = ?2)) \
+     VALUES (?1, ?2, ?3, ?4, ?5) \
      ON CONFLICT(wallet_id, outpoint) DO UPDATE SET \
         value = excluded.value, \
         script = excluded.script, \
         is_sweep_placeholder = 0, \
         winner_mined_height = NULL, \
-        spent = ?5 OR core_utxos.spent AND (core_utxos.is_sweep_placeholder = 1 \
-            OR core_utxos.spent_in_txid IS NULL OR excluded.spent), \
+        spent = CASE WHEN core_utxos.is_sweep_placeholder = 1 AND core_utxos.spent \
+            THEN 1 ELSE excluded.spent END, \
         spent_in_txid = CASE \
-            WHEN ?5 OR core_utxos.is_sweep_placeholder = 1 OR excluded.spent \
-            THEN core_utxos.spent_in_txid ELSE NULL END";
+            WHEN core_utxos.is_sweep_placeholder = 1 AND core_utxos.spent THEN core_utxos.spent_in_txid \
+            WHEN excluded.spent THEN core_utxos.spent_in_txid \
+            ELSE NULL END";
+
+/// A coin of [`CoreChangeSet::recredited_outpoints`]: an existing row keeps what it says of the
+/// spend, and a new one is spent when a stored transaction spends the coin, a mempool one too. That
+/// may hide a coin whose spender is stale, and never offers one twice.
+const FILL_UTXO_SQL: &str = "INSERT INTO core_utxos \
+        (wallet_id, outpoint, value, script, spent) \
+     VALUES (?1, ?2, ?3, ?4, ?5 OR EXISTS (SELECT 1 FROM core_transaction_inputs \
+        WHERE wallet_id = ?1 AND outpoint = ?2)) \
+     ON CONFLICT(wallet_id, outpoint) DO UPDATE SET \
+        value = excluded.value, \
+        script = excluded.script, \
+        is_sweep_placeholder = 0, \
+        winner_mined_height = NULL \
+     WHERE core_utxos.is_sweep_placeholder = 1";
 
 /// Upsert one `core_utxos` row; `spent` marks spent-only synthetic rows.
 ///
@@ -1348,15 +1414,14 @@ pub fn load_state(
             blob::check_size(row.get::<_, i64>(2)?)?;
             let blob_bytes: Vec<u8> = row.get(3)?;
             let txid = dashcore::Txid::from_slice(&txid_bytes)?;
-            let islock: dashcore::ephemerealdata::instant_lock::InstantLock =
-                blob::decode(&blob_bytes)?;
-            // A lock vouches for the transaction it names and no other.
-            if islock.txid != txid {
-                tracing::warn!(%txid, named = %islock.txid, "a stored InstantSend lock names another transaction; ignored");
-                continue;
+            if let Some(lock) = lock_of_row(&txid, &blob_bytes)? {
+                cs.instant_locks_for_non_final_records.insert(txid, lock);
             }
-            cs.instant_locks_for_non_final_records.insert(txid, islock);
         }
+    }
+    for record in &mut cs.records {
+        let lock = cs.instant_locks_for_non_final_records.get(&record.txid);
+        record.context = effective_context(&record.context, lock);
     }
 
     // Sync watermarks + persisted chain lock. Read `length()` first so an
@@ -1557,6 +1622,24 @@ fn height_column_u32(
 /// A height-only row is not synthesized because UTXO height is not attested
 /// block context and must not masquerade as a `BlockInfo`.
 pub fn get_tx_record(
+    conn: &Connection,
+    wallet_id: &WalletId,
+    txid: &dashcore::Txid,
+    ctx: &LoadCtx,
+) -> Result<Option<TransactionRecord>, WalletStorageError> {
+    let Some(mut record) = get_stored_tx_record(conn, wallet_id, txid, ctx)? else {
+        return Ok(None);
+    };
+    if record.block_info().is_none() {
+        let lock = stored_instant_lock(conn, wallet_id, txid)?;
+        record.context = effective_context(&record.context, lock.as_ref());
+    }
+    Ok(Some(record))
+}
+
+/// [`get_tx_record`] as written, before [`effective_context`]: for the writers that merge into a
+/// stored record and write it back.
+pub(crate) fn get_stored_tx_record(
     conn: &Connection,
     wallet_id: &WalletId,
     txid: &dashcore::Txid,

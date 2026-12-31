@@ -82,6 +82,12 @@ pub struct CoreChangeSet {
     /// (i.e. `OutputRole::Received` or `OutputRole::Change` per the upstream `TransactionRecord`).
     pub new_utxos: Vec<Utxo>,
 
+    /// Those of [`Self::new_utxos`] a block credits to a transaction the wallet already had: a scan
+    /// delivers an earlier block again for addresses derived since. The wallet can have forgotten a
+    /// spend of such a coin, so a backend that knows of one keeps it spent.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub recredited_outpoints: BTreeSet<OutPoint>,
+
     /// InstantSend locks observed for records that are NOT yet in a chain-locked block (i.e.
     /// records still in `Mempool`, `InstantSend`, or `InBlock` context — anything
     /// `InChainLockedBlock` is excluded since chain-lock finality already supersedes IS).
@@ -545,6 +551,15 @@ fn context_rank(context: &key_wallet::transaction_checking::TransactionContext) 
     }
 }
 
+impl CoreChangeSet {
+    /// The coins delivered with a transaction new to the wallet.
+    fn delivered_as_new(&self) -> BTreeSet<OutPoint> {
+        (self.new_utxos.iter().map(|utxo| utxo.outpoint))
+            .filter(|outpoint| !self.recredited_outpoints.contains(outpoint))
+            .collect()
+    }
+}
+
 impl Merge for CoreChangeSet {
     fn merge(&mut self, other: Self) {
         // A later record reinstates a swept transaction. Remove its sweep because backends
@@ -588,6 +603,14 @@ impl Merge for CoreChangeSet {
             self.sweeps.retain(|batch| !batch.txids.is_empty());
         }
 
+        // One ordinary delivery of a coin is enough to make it one.
+        if !self.recredited_outpoints.is_empty() || !other.recredited_outpoints.is_empty() {
+            let ordinary = &self.delivered_as_new() | &other.delivered_as_new();
+            self.recredited_outpoints
+                .extend(other.recredited_outpoints.iter().copied());
+            self.recredited_outpoints
+                .retain(|outpoint| !ordinary.contains(outpoint));
+        }
         coalesce_newest_wins(&mut self.records, other.records, |r| r.txid);
         coalesce_newest_wins(&mut self.account_records, other.account_records, |r| {
             (r.txid, r.account_type)
