@@ -81,6 +81,12 @@ impl<'a, C> ProviderBinding<'a, C> {
     }
 }
 
+/// Whether two extended keys derive the same children. Their networks are not compared: an
+/// encoded key names regtest and devnet as testnet, so a wallet read back from a store does too.
+fn same_key(a: &ExtendedPubKey, b: &ExtendedPubKey) -> bool {
+    a.public_key == b.public_key && a.chain_code == b.chain_code
+}
+
 impl<B: TransactionBroadcaster + ?Sized> IdentityWallet<B> {
     /// Verify the signer behind `crypto` resolves the seed that owns this wallet.
     ///
@@ -116,7 +122,7 @@ impl<B: TransactionBroadcaster + ?Sized> IdentityWallet<B> {
         }
 
         let derived = crypto.receiving_xpub(&path).await?;
-        if derived == expected {
+        if same_key(&derived, &expected) {
             Ok((SeedBindingVerification::Verified, candidate))
         } else {
             Err(PlatformWalletError::SeedMismatch {
@@ -138,7 +144,7 @@ impl<B: TransactionBroadcaster + ?Sized> IdentityWallet<B> {
                 "could not derive the seed's BIP44 account 0: {e}"
             ))
         })?;
-        if ExtendedPubKey::from_priv(&account) == expected {
+        if same_key(&ExtendedPubKey::from_priv(&account), &expected) {
             Ok(())
         } else {
             Err(PlatformWalletError::SeedMismatch {

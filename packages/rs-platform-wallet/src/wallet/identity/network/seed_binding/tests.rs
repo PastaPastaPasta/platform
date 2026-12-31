@@ -30,6 +30,36 @@ async fn verify_seed_binds_accepts_matching_signer() {
     wallet.verify_seed_binds(&crypto).await.unwrap();
 }
 
+/// A stored extended key names every test network as testnet, so a regtest wallet read back from
+/// a store holds its own account key under that network.
+#[tokio::test]
+async fn verify_seed_binds_accepts_the_key_of_a_reloaded_regtest_wallet() {
+    let manager = make_manager();
+    let network = Network::Regtest;
+    let seed = seed_for(TEST_MNEMONIC);
+    let wallet = manager.seeded_wallet(network, &seed).await;
+    {
+        let mut ledger = wallet.identity().core.ledger().write().await.unwrap();
+        let (stored, _) = ledger.wallet_mut_and_info_mut();
+        let account = stored
+            .accounts
+            .standard_bip44_accounts
+            .get_mut(&ChildIndex::ZERO)
+            .unwrap();
+        account.account_xpub =
+            key_wallet::bip32::ExtendedPubKey::decode(&account.account_xpub.encode()).unwrap();
+        assert_eq!(account.account_xpub.network, Network::Testnet);
+    }
+
+    let crypto = SeedCryptoProvider::from_seed(*seed, network);
+    wallet.verify_seed_binds(&crypto).await.unwrap();
+    wallet
+        .identity()
+        .refuse_a_seed_of_another_wallet(&seed)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn verify_seed_binds_rejects_wrong_signer() {
     let manager = make_manager();
