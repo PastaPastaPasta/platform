@@ -287,6 +287,28 @@ async fn should_start_no_loop_for_a_wallet_without_an_interrupted_lock() {
     assert!(process.manager.shutdown().await.all_clean());
 }
 
+/// A host that resumes the locks itself: the load leaves the lock alone, and the host's resume
+/// sends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn should_leave_an_interrupted_lock_to_a_host_that_resumes_them() {
+    let process = Process::over(Stored::with_a_lock_at(Built), CoreNetwork::default());
+    process.manager.set_host_resumes_asset_locks(true);
+    process.manager.load_from_persistor().await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!process.loop_runs());
+    assert!(process.open().await.is_empty());
+    assert!(process.network.sent().is_empty(), "the load sent it");
+
+    let wallet = process.manager.registered_wallet(&process.wallet_id).await;
+    let locks = Arc::clone(wallet.asset_locks());
+    let _ = locks
+        .resume_asset_lock(&process.out_point, Some(Duration::from_millis(50)))
+        .await;
+    assert_eq!(process.network.sent(), [process.out_point.txid]);
+    assert!(process.manager.shutdown().await.all_clean());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn should_end_a_send_at_shutdown_and_leave_the_lock_to_be_sent_again() {
     let process = Process::started(

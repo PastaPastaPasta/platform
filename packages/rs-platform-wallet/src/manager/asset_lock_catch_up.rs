@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,6 +42,8 @@ pub(crate) struct AssetLockCatchUpManager {
     wallets: Arc<ArcSwap<BTreeMap<WalletId, Arc<PlatformWallet>>>>,
     sync: SyncLoop,
     policy: ResumePolicy,
+    /// See [`PlatformWalletManager::set_host_resumes_asset_locks`].
+    host_resumes: AtomicBool,
 }
 
 impl AssetLockCatchUpManager {
@@ -53,6 +56,7 @@ impl AssetLockCatchUpManager {
             wallets,
             sync: SyncLoop::new(WalletWorker::AssetLockCatchUp, registry, policy.check_base),
             policy,
+            host_resumes: AtomicBool::new(false),
         }
     }
 
@@ -123,6 +127,18 @@ impl SyncCoordinator for AssetLockCatchUpManager {
 }
 
 impl<P: PlatformWalletPersistence + 'static> PlatformWalletManager<P> {
+    /// Leave the locks an earlier process left without a proof to the host, which resumes them
+    /// with [`AssetLockManager::resume_asset_lock`]. For a host with rules of its own for what may
+    /// be sent again, such as a lock its user gave up: the loop would send it all the same. Set it
+    /// before the wallets are loaded; a loop that runs already is not stopped.
+    ///
+    /// [`AssetLockManager::resume_asset_lock`]: crate::AssetLockManager::resume_asset_lock
+    pub fn set_host_resumes_asset_locks(&self, resumes: bool) {
+        self.asset_lock_catch_up_manager
+            .host_resumes
+            .store(resumes, Ordering::Release);
+    }
+
     /// Catch up on the locks a load found interrupted, wallet by wallet. Called once the whole
     /// load succeeded: a wallet it takes back again must not have one of its locks sent.
     ///
@@ -133,7 +149,8 @@ impl<P: PlatformWalletPersistence + 'static> PlatformWalletManager<P> {
         &self,
         interrupted: Vec<(Arc<PlatformWallet>, BTreeSet<OutPoint>)>,
     ) {
-        if interrupted.is_empty() {
+        let host_resumes = &self.asset_lock_catch_up_manager.host_resumes;
+        if interrupted.is_empty() || host_resumes.load(Ordering::Acquire) {
             return;
         }
         for (wallet, locks) in interrupted {
