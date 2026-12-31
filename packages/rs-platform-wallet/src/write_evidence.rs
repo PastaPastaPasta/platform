@@ -88,7 +88,15 @@ impl WriteEvidence {
         &self.steps
     }
 
-    /// What this call's wait for `step` established, when it waited for it.
+    /// The write's steps, handed over: for a write made of other writes, which lists their
+    /// steps after one another, in the order they were sent.
+    pub fn into_steps(self) -> Vec<StepEvidence> {
+        self.steps
+    }
+
+    /// What this call's wait for `step` established, when it waited for it. A write that sent
+    /// several transitions of one kind lists a step of that name for each; this is the first,
+    /// and [`Self::steps`] holds them all.
     pub fn wait_of(&self, step: WriteStep) -> Option<&WaitResult> {
         self.steps
             .iter()
@@ -215,6 +223,72 @@ pub enum WriteStep {
     ContractFeeClaim,
     /// The signed transition an app built, of whatever kind it is.
     AppTransition,
+    /// The update of an identity's keys.
+    IdentityUpdate,
+    /// The raise of the limits of one of an identity's keys.
+    IdentityKeyLimitsUpdate,
+    /// The delete of a pending DPNS preorder about to expire, before the name is preordered anew.
+    DpnsExpiringPreorderDelete,
+    /// The preorder of a DPNS name.
+    DpnsPreorder,
+    /// The create of a DPNS name's domain, which registers the name.
+    DpnsDomain,
+    /// The delete of a DPNS name's domain, which gives the name up and frees it.
+    DpnsNameDelete,
+    /// The tombstone of a DPNS name, which gives the name up for good.
+    DpnsNameTombstone,
+    /// A moderation of a contract's user or document, or a step of a team's action on one.
+    ContractUserModeration,
+    /// The vote of a masternode.
+    MasternodeVote,
+    /// The transfer of fee shares of a contract to another identity.
+    FeeShareTransfer,
+    /// The offer of fee shares of a contract for sale.
+    FeeShareOffer,
+    /// The withdrawal of an offer of fee shares.
+    FeeShareOfferWithdrawal,
+    /// The purchase of fee shares another identity offers.
+    FeeSharePurchase,
+    /// The transfer of credits from Platform addresses to Platform addresses.
+    AddressFundsTransfer,
+    /// The withdrawal of credits from Platform addresses to a Core address.
+    AddressCreditWithdrawal,
+    /// The funding of Platform addresses from an asset lock.
+    AddressFundingFromAssetLock,
+    /// The shield of credits from Platform addresses into the shielded pool.
+    Shield,
+    /// The shield of credits from an identity's balance into the shielded pool.
+    ShieldFromIdentity,
+    /// The transfer of credits inside the shielded pool, a tip included.
+    ShieldedTransfer,
+    /// The unshield of credits from the shielded pool to a Platform address.
+    Unshield,
+    /// The withdrawal of credits from the shielded pool to a Core address.
+    ShieldedWithdrawal,
+    /// The identity create paid from the shielded pool.
+    IdentityCreateFromShieldedPool,
+    /// The identity top-up paid from the shielded pool.
+    IdentityTopUpFromShieldedPool,
+    /// The shield of an asset lock's credits into the shielded pool.
+    ShieldFromAssetLock,
+    /// The purchase of tokens into their shielded pool, paid from the credit pool.
+    TokenPurchaseFromShieldedPool,
+    /// The transfer of tokens inside their shielded pool, its fee paid from the credit pool.
+    TokenShieldedTransferWithShieldedFee,
+    /// The unshield of tokens to an identity's balance, its fee paid from the credit pool.
+    TokenUnshieldWithShieldedFee,
+    /// The shield of an identity's tokens into the token's shielded pool.
+    TokenShield,
+    /// The purchase of tokens into their shielded pool, paid by an identity.
+    TokenDirectPurchaseToPool,
+    /// The mint of tokens into their shielded pool.
+    TokenMintToPool,
+    /// The transfer of tokens inside their shielded pool, its fee paid by an identity.
+    TokenShieldedTransfer,
+    /// The unshield of tokens to an identity's balance, its fee paid by an identity.
+    TokenUnshield,
+    /// The burn of tokens from their shielded pool.
+    TokenBurnFromPool,
 }
 
 impl WriteStep {
@@ -251,31 +325,48 @@ impl WriteStep {
             Self::DataContractUpdate => "data_contract_update",
             Self::ContractFeeClaim => "contract_fee_claim",
             Self::AppTransition => "app_transition",
+            Self::IdentityUpdate => "identity_update",
+            Self::IdentityKeyLimitsUpdate => "identity_key_limits_update",
+            Self::DpnsExpiringPreorderDelete => "dpns_expiring_preorder_delete",
+            Self::DpnsPreorder => "dpns_preorder",
+            Self::DpnsDomain => "dpns_domain",
+            Self::DpnsNameDelete => "dpns_name_delete",
+            Self::DpnsNameTombstone => "dpns_name_tombstone",
+            Self::ContractUserModeration => "contract_user_moderation",
+            Self::MasternodeVote => "masternode_vote",
+            Self::FeeShareTransfer => "fee_share_transfer",
+            Self::FeeShareOffer => "fee_share_offer",
+            Self::FeeShareOfferWithdrawal => "fee_share_offer_withdrawal",
+            Self::FeeSharePurchase => "fee_share_purchase",
+            Self::AddressFundsTransfer => "address_funds_transfer",
+            Self::AddressCreditWithdrawal => "address_credit_withdrawal",
+            Self::AddressFundingFromAssetLock => "address_funding_from_asset_lock",
+            Self::Shield => "shield",
+            Self::ShieldFromIdentity => "shield_from_identity",
+            Self::ShieldedTransfer => "shielded_transfer",
+            Self::Unshield => "unshield",
+            Self::ShieldedWithdrawal => "shielded_withdrawal",
+            Self::IdentityCreateFromShieldedPool => "identity_create_from_shielded_pool",
+            Self::IdentityTopUpFromShieldedPool => "identity_top_up_from_shielded_pool",
+            Self::ShieldFromAssetLock => "shield_from_asset_lock",
+            Self::TokenPurchaseFromShieldedPool => "token_purchase_from_shielded_pool",
+            Self::TokenShieldedTransferWithShieldedFee => {
+                "token_shielded_transfer_with_shielded_fee"
+            }
+            Self::TokenUnshieldWithShieldedFee => "token_unshield_with_shielded_fee",
+            Self::TokenShield => "token_shield",
+            Self::TokenDirectPurchaseToPool => "token_direct_purchase_to_pool",
+            Self::TokenMintToPool => "token_mint_to_pool",
+            Self::TokenShieldedTransfer => "token_shielded_transfer",
+            Self::TokenUnshield => "token_unshield",
+            Self::TokenBurnFromPool => "token_burn_from_pool",
         }
     }
 }
 
 /// The value of a typed wait and the rest of what the wait established, nothing copied.
 pub fn split_typed_wait<T>(waited: TypedWaitResult<T>) -> (T, WaitResult) {
-    let TypedWaitResult {
-        value,
-        guarantee,
-        owner_balance,
-        metadata,
-        receipt,
-        state_before_block,
-    } = waited;
-    (
-        value,
-        TypedWaitResult {
-            value: (),
-            guarantee,
-            owner_balance,
-            metadata,
-            receipt,
-            state_before_block,
-        },
-    )
+    waited.split()
 }
 
 /// The proved result of a general wait and the rest of what the wait established, nothing
@@ -418,6 +509,39 @@ pub(crate) mod test_steps {
             WriteStep::DataContractUpdate,
             WriteStep::ContractFeeClaim,
             WriteStep::AppTransition,
+            WriteStep::IdentityUpdate,
+            WriteStep::IdentityKeyLimitsUpdate,
+            WriteStep::DpnsExpiringPreorderDelete,
+            WriteStep::DpnsPreorder,
+            WriteStep::DpnsDomain,
+            WriteStep::DpnsNameDelete,
+            WriteStep::DpnsNameTombstone,
+            WriteStep::ContractUserModeration,
+            WriteStep::MasternodeVote,
+            WriteStep::FeeShareTransfer,
+            WriteStep::FeeShareOffer,
+            WriteStep::FeeShareOfferWithdrawal,
+            WriteStep::FeeSharePurchase,
+            WriteStep::AddressFundsTransfer,
+            WriteStep::AddressCreditWithdrawal,
+            WriteStep::AddressFundingFromAssetLock,
+            WriteStep::Shield,
+            WriteStep::ShieldFromIdentity,
+            WriteStep::ShieldedTransfer,
+            WriteStep::Unshield,
+            WriteStep::ShieldedWithdrawal,
+            WriteStep::IdentityCreateFromShieldedPool,
+            WriteStep::IdentityTopUpFromShieldedPool,
+            WriteStep::ShieldFromAssetLock,
+            WriteStep::TokenPurchaseFromShieldedPool,
+            WriteStep::TokenShieldedTransferWithShieldedFee,
+            WriteStep::TokenUnshieldWithShieldedFee,
+            WriteStep::TokenShield,
+            WriteStep::TokenDirectPurchaseToPool,
+            WriteStep::TokenMintToPool,
+            WriteStep::TokenShieldedTransfer,
+            WriteStep::TokenUnshield,
+            WriteStep::TokenBurnFromPool,
         ];
         for step in &all {
             match step {
@@ -450,7 +574,40 @@ pub(crate) mod test_steps {
                 | WriteStep::DataContractCreate
                 | WriteStep::DataContractUpdate
                 | WriteStep::ContractFeeClaim
-                | WriteStep::AppTransition => {}
+                | WriteStep::AppTransition
+                | WriteStep::IdentityUpdate
+                | WriteStep::IdentityKeyLimitsUpdate
+                | WriteStep::DpnsExpiringPreorderDelete
+                | WriteStep::DpnsPreorder
+                | WriteStep::DpnsDomain
+                | WriteStep::DpnsNameDelete
+                | WriteStep::DpnsNameTombstone
+                | WriteStep::ContractUserModeration
+                | WriteStep::MasternodeVote
+                | WriteStep::FeeShareTransfer
+                | WriteStep::FeeShareOffer
+                | WriteStep::FeeShareOfferWithdrawal
+                | WriteStep::FeeSharePurchase
+                | WriteStep::AddressFundsTransfer
+                | WriteStep::AddressCreditWithdrawal
+                | WriteStep::AddressFundingFromAssetLock
+                | WriteStep::Shield
+                | WriteStep::ShieldFromIdentity
+                | WriteStep::ShieldedTransfer
+                | WriteStep::Unshield
+                | WriteStep::ShieldedWithdrawal
+                | WriteStep::IdentityCreateFromShieldedPool
+                | WriteStep::IdentityTopUpFromShieldedPool
+                | WriteStep::ShieldFromAssetLock
+                | WriteStep::TokenPurchaseFromShieldedPool
+                | WriteStep::TokenShieldedTransferWithShieldedFee
+                | WriteStep::TokenUnshieldWithShieldedFee
+                | WriteStep::TokenShield
+                | WriteStep::TokenDirectPurchaseToPool
+                | WriteStep::TokenMintToPool
+                | WriteStep::TokenShieldedTransfer
+                | WriteStep::TokenUnshield
+                | WriteStep::TokenBurnFromPool => {}
             }
         }
         all

@@ -20,6 +20,7 @@
 //! that keeps them in memory. The types a store reads and writes are public
 //! for that; the engine itself is not.
 
+pub(crate) mod admission;
 pub mod conformance;
 pub(crate) mod crash_point;
 pub mod kind;
@@ -46,14 +47,21 @@ use dpp::consensus::ConsensusError;
 use dpp::serialization::{PlatformDeserializableTrusted, PlatformSerializable};
 use dpp::state_transition::split_form::RawStateTransition;
 use dpp::state_transition::StateTransition;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 use dpp::util::hash::hash_single;
 use dpp::version::PlatformVersion;
 use tokio::sync::Mutex as AsyncMutex;
 
+#[cfg(any(test, feature = "test-utils"))]
+use self::admission::Admission;
+use self::admission::Turns;
 use self::crash_point::Stage;
+#[cfg(any(test, feature = "test-utils"))]
+use self::kind::{Attribution, Probe};
 use self::kind::{DurablyApplied, OperationKind};
 use self::policy::ResumePolicy;
+#[cfg(any(test, feature = "test-utils"))]
+use self::record::LandedBy;
 use self::record::{
     Attempt, DispatchState, Gate, IntentKey, NewOperation, OperationId, OperationState,
     OperationSummary, PendingOperation,
@@ -358,6 +366,9 @@ pub(crate) struct Outbox {
     /// One lock per operation being resolved: an outcome is applied by one
     /// resolver at a time.
     resolving: Mutex<HashMap<OperationId, Arc<AsyncMutex<()>>>>,
+    /// One turn per request that is being prepared: one call for it at a time
+    /// looks at the earlier operations and records its own ([`Self::admit`]).
+    turns: Turns,
     /// Held while a record is read and then changed on what was read, so
     /// of two callers that close the same operation one finds it closed and
     /// tells nobody, and of two that find its bytes due one sends them.
@@ -368,6 +379,10 @@ pub(crate) struct Outbox {
     /// The open operations whose identity nonce this process offered to the
     /// identity's next transition. Forgotten in a restart, as the offer is.
     nonce_offered: Mutex<BTreeSet<OperationId>>,
+    /// When this process first found the inputs of an open operation consumed
+    /// with nothing to show by what, in seconds since the Unix epoch
+    /// ([`resolve::ATTRIBUTION_RECHECK_GAP`]).
+    first_found_consumed: Mutex<HashMap<OperationId, u64>>,
 }
 
 impl Outbox {
@@ -379,9 +394,11 @@ impl Outbox {
             #[cfg(test)]
             stage_hook: Mutex::new(None),
             resolving: Mutex::new(HashMap::new()),
+            turns: Turns::default(),
             changing: Mutex::new(()),
             unwithdrawn: Unwithdrawn::default(),
             nonce_offered: Mutex::default(),
+            first_found_consumed: Mutex::default(),
         }
     }
 
@@ -426,13 +443,21 @@ impl Outbox {
         &self,
         wallet_id: WalletId,
     ) -> Result<Vec<PendingOperationInfo>, OutboxStoreError> {
-        self.withdraw_leftovers();
         Ok(self
-            .store
             .summaries(wallet_id)?
             .iter()
             .map(|summary| PendingOperationInfo::of(summary, &ResumePolicy::DEFAULT))
             .collect())
+    }
+
+    /// Every operation of the wallet the store holds, open or closed, oldest
+    /// first, as the store lists it.
+    pub(crate) fn summaries(
+        &self,
+        wallet_id: WalletId,
+    ) -> Result<Vec<OperationSummary>, OutboxStoreError> {
+        self.withdraw_leftovers();
+        self.store.summaries(wallet_id)
     }
 
     /// Give up on a dispatched operation of the wallet. It is closed
@@ -480,7 +505,7 @@ impl Outbox {
             self.store.abandon(wallet_id, id, at)?;
             before
         };
-        self.nonce_offered().remove(&id);
+        self.forget_notes(id);
         if let (Some(summary), Some(observer)) = (closed, &self.observer) {
             observer(&PendingOperationInfo::of(&summary, &ResumePolicy::DEFAULT));
         }
@@ -514,11 +539,37 @@ impl Outbox {
                 },
             })
         };
-        self.nonce_offered().remove(&id);
+        self.forget_notes(id);
         if let Some(record) = closed {
             self.announce(&OperationSummary::of(&record));
         }
         Ok(())
+    }
+
+    /// Drop what this process noted of the operation `id`, which is closed.
+    fn forget_notes(&self, id: OperationId) {
+        self.nonce_offered().remove(&id);
+        self.first_found_consumed().remove(&id);
+    }
+
+    fn first_found_consumed(&self) -> MutexGuard<'_, HashMap<OperationId, u64>> {
+        self.first_found_consumed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Note that a look at `at` found the inputs of the open operation `id`
+    /// consumed with nothing to show by what. Returns when the first such
+    /// look of this process was.
+    fn note_found_consumed(&self, id: OperationId, at: u64) -> u64 {
+        *self.first_found_consumed().entry(id).or_insert(at)
+    }
+
+    /// Leave the operation `id` as a look `age` seconds ago that found its
+    /// inputs consumed, with nothing to show by what, would have.
+    #[cfg(test)]
+    pub(crate) fn found_consumed_ago(&self, id: OperationId, age: u64) {
+        self.first_found_consumed().insert(id, now() - age);
     }
 
     fn nonce_offered(&self) -> MutexGuard<'_, BTreeSet<OperationId>> {
@@ -585,7 +636,7 @@ impl Outbox {
 
     /// The lock a resolver of the operation `id` holds from before it reads
     /// the record until it is done with it.
-    pub(super) fn resolving_lock(&self, id: OperationId) -> Arc<AsyncMutex<()>> {
+    pub(crate) fn resolving_lock(&self, id: OperationId) -> Arc<AsyncMutex<()>> {
         let mut resolving = self
             .resolving
             .lock()
@@ -608,7 +659,10 @@ impl Outbox {
 
     /// Record an operation before it is signed, taking its intent key and
     /// its gates, or refuse it while an open operation holds one of them.
-    pub(crate) fn reserve(
+    ///
+    /// Private to the outbox: a request records with [`Self::reserve_admitted`], so that no call
+    /// overlapping it can record the same one.
+    fn reserve(
         &self,
         wallet_id: WalletId,
         kind: OperationKind,
@@ -740,9 +794,34 @@ impl Outbox {
         gates: Vec<Gate>,
         bytes: Vec<u8>,
     ) -> OperationId {
-        let mut reservation = self
+        let reservation = self
             .reserve(wallet_id, kind, intent_key, gates)
             .expect("reserved");
+        self.dispatch_for_test(reservation, bytes)
+    }
+
+    /// Record an operation of the call that was let in, and close it as executed.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn execute_for_test(&self, admission: Admission) {
+        let probe = OperationKind::Probe(Probe {
+            attribution: Attribution::Unknown,
+            stores: false,
+            further_attempts: false,
+        });
+        let reservation = self
+            .reserve_admitted(admission, probe, Vec::new())
+            .expect("reserved");
+        let id = self.dispatch_for_test(reservation, vec![1]);
+        let executed = OperationState::Landed {
+            height: 1,
+            by: LandedBy::Hash,
+        };
+        self.close_applied(id, executed, DurablyApplied::nothing_to_store())
+            .expect("closed");
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    fn dispatch_for_test(&self, mut reservation: Reservation, bytes: Vec<u8>) -> OperationId {
         let id = reservation.id();
         self.store
             .record_attempt(
@@ -761,10 +840,18 @@ impl Outbox {
         id
     }
 
-    /// Remove every record of the wallet. The caller holds the wallet's
-    /// teardown gate, so none of its operations is being sent.
+    /// Remove every record of the wallet, and what this process noted of
+    /// them. The caller holds the wallet's teardown gate, so none of its
+    /// operations is being sent.
     pub(crate) fn purge_wallet(&self, wallet_id: WalletId) -> Result<usize, OutboxStoreError> {
-        self.store.purge_wallet(wallet_id)
+        // Only an open operation has notes. A store that cannot list them
+        // does not stop the removal: it leaves a few bytes in memory.
+        let open = self.store.open_operations(wallet_id).unwrap_or_default();
+        let purged = self.store.purge_wallet(wallet_id)?;
+        for operation in open {
+            self.forget_notes(operation.id);
+        }
+        Ok(purged)
     }
 
     /// Send the signed transition of a reserved operation.
