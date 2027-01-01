@@ -15,12 +15,11 @@ use key_wallet::wallet::managed_wallet_info::transaction_builder::{
 use key_wallet::wallet::managed_wallet_info::wallet_info_interface::WalletInfoInterface;
 
 use crate::error::PlatformWalletError;
-use crate::wallet::asset_lock::manager::DEFAULT_FEE_PER_KB;
 use crate::wallet::asset_lock::{
     max_asset_lock_inputs, AssetLockOperationContext, AssetLockOperationRegistration,
     AssetLockOperationSnapshot,
 };
-use crate::wallet::core::resolved_funding_accounts;
+use crate::wallet::core::{resolved_funding_accounts, CORE_FEE_RATE_DUFFS_PER_KB};
 use crate::wallet::PlatformWallet;
 use crate::ASSET_LOCK_FUNDING_SOURCES;
 
@@ -132,7 +131,7 @@ impl PlatformWallet {
         // key or address is touched. With no add_funding calls this local
         // builder carries no live reservation sets.
         let built = TransactionBuilder::new()
-            .set_fee_rate(FeeRate::new(DEFAULT_FEE_PER_KB))
+            .set_fee_rate(FeeRate::new(CORE_FEE_RATE_DUFFS_PER_KB))
             .set_current_height(height)
             .set_selection_strategy(SelectionStrategy::All)
             .require_final_inputs()
