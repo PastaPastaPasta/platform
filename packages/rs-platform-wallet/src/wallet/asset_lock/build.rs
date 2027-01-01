@@ -2230,6 +2230,10 @@ impl<B: TransactionBroadcaster + ?Sized> AssetLockManager<B> {
                     // a handed-back index would let the next lock share its
                     // funding address. Those keep the index used.
                     //
+                    // So does a superseded lock: its send tried peers, so one
+                    // may hold it and its funding key, though it can no longer
+                    // confirm.
+                    //
                     // Under the build→persist gate, as on the pre-broadcast
                     // exits: a build that ran while this lock was out
                     // snapshotted every funding pool with the index still
@@ -2238,7 +2242,7 @@ impl<B: TransactionBroadcaster + ?Sized> AssetLockManager<B> {
                     // marked used again on disk and skipped after a restart.
                     // Lock order is the one every build takes: this gate,
                     // then the manager.
-                    if removal_must_be_durable {
+                    if removal_must_be_durable && !superseded {
                         let build_persist_guard = self.operations.build_persist_serial.lock().await;
                         self.hand_back_unsent_funding_index(
                             &in_broadcast_pin,

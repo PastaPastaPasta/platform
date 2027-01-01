@@ -2966,11 +2966,27 @@ async fn should_durably_remove_a_rejected_own_identity_lock() {
 }
 
 /// The sweep that tells the send it lost drops the lock's row as well, from another task: before
-/// or after the send gets its answer.
+/// or after the send gets its answer. Its coin is free again, its funding key stays used: a peer
+/// may hold the lock.
 #[tokio::test]
 async fn should_free_what_a_superseded_lock_held_whether_or_not_its_row_is_gone() {
+    use dashcore::blockdata::transaction::special_transaction::TransactionPayload;
+
+    fn funding_key(lock: &Transaction) -> dashcore::ScriptBuf {
+        match &lock.special_transaction_payload {
+            Some(TransactionPayload::AssetLockPayloadType(payload)) => {
+                payload.credit_outputs[0].script_pubkey.clone()
+            }
+            other => panic!("not an asset lock: {other:?}"),
+        }
+    }
+
     let winner = Txid::from_byte_array([0xee; 32]);
-    for row_gone in [false, true] {
+    for (funding_type, row_gone) in OWN_IDENTITY_FUNDINGS
+        .into_iter()
+        .flat_map(|funding_type| [(funding_type, false), (funding_type, true)])
+    {
+        let case = format!("{funding_type:?}, row_gone={row_gone}");
         let persistence = Arc::new(CapturingPersistence::default());
         let broadcaster = Arc::new(UnansweredBroadcaster::default());
         let (manager, signer) = funded_asset_lock_manager_with_persistence(
@@ -2979,8 +2995,10 @@ async fn should_free_what_a_superseded_lock_held_whether_or_not_its_row_is_gone(
         )
         .await;
         let core = manager.core.clone();
+        let (seen, lost) = tokio::sync::oneshot::channel();
         broadcaster.meanwhile(move |sent| async move {
             let swept = [sent.txid()];
+            seen.send(sent).unwrap();
             core.generation()
                 .sends_in_flight()
                 .note_swept(&swept, winner);
@@ -2989,20 +3007,27 @@ async fn should_free_what_a_superseded_lock_held_whether_or_not_its_row_is_gone(
                 remove_tracked_asset_locks_for_swept(wallets, &wallet_id, &swept).await;
             }
         });
-        let fund = || fund_own_identity(&manager, &signer, AssetLockFundingType::IdentityTopUp);
+        let fund = || fund_own_identity(&manager, &signer, funding_type);
 
         assert_matches!(
             fund().await,
             Err(PlatformWalletError::TransactionSuperseded { by, .. }) if by == winner,
-            "row_gone={row_gone}"
+            "{case}"
         );
         assert!(manager.list_tracked_locks().await.is_empty());
         assert!(persistence.rows_on_disk().is_empty());
-        assert_eq!(persistence.released.lock().unwrap().len(), 1);
+        assert!(persistence.released.lock().unwrap().is_empty(), "{case}");
 
-        // The next lock takes the coin the lost one held.
+        // The next lock takes the coin the lost one held, and another key.
         fund().await.unwrap_err();
-        assert_eq!(broadcaster.sent(), 2, "row_gone={row_gone}");
+        assert_eq!(broadcaster.sent(), 2, "{case}");
+        let (lost, next) = (lost.await.unwrap(), manager.list_tracked_locks().await);
+        let next = &next[0].transaction;
+        assert_eq!(
+            next.input[0].previous_output, lost.input[0].previous_output,
+            "{case}"
+        );
+        assert_ne!(funding_key(next), funding_key(&lost), "{case}");
     }
 }
 
