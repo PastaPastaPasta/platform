@@ -3031,6 +3031,59 @@ async fn should_free_what_a_superseded_lock_held_whether_or_not_its_row_is_gone(
     }
 }
 
+/// Nothing was sent, so no peer can hold the lock: its funding key goes back with its coin. Kept
+/// used, more of these than an account starts with keys would leave none to build on.
+#[tokio::test]
+async fn should_hand_back_the_funding_index_of_a_lock_superseded_before_its_send() {
+    for funding_type in OWN_IDENTITY_FUNDINGS {
+        let broadcaster = Arc::new(UnansweredBroadcaster::default());
+        let (manager, signer, persistence) =
+            funded_asset_lock_manager(Arc::clone(&broadcaster)).await;
+        let lose_before_the_send = |out_point: OutPoint| {
+            let mut wallets = manager.core.wallet_manager.try_write().unwrap();
+            let info = wallets.info_mut(&manager.core.wallet_id);
+            let inputs = info.tracked_asset_locks[&out_point]
+                .transaction
+                .input
+                .clone();
+            fixtures::see_transaction(
+                &mut info.core_wallet,
+                fixtures::transaction(2, inputs, Vec::new()),
+                TransactionContext::InstantSend(dashcore::InstantLock::default()),
+            );
+        };
+
+        for round in 1..=key_wallet::managed_account::address_pool::DEFAULT_SPECIAL_GAP_LIMIT + 1 {
+            let lost = manager
+                .broadcast_funded_asset_lock_tracked(
+                    AssetLockBuildAmount::Exact(1_000_000),
+                    &ASSET_LOCK_FUNDING_SOURCES,
+                    0,
+                    funding_type,
+                    0,
+                    None,
+                    &signer,
+                    None,
+                    None,
+                    lose_before_the_send,
+                )
+                .await;
+
+            assert_matches!(
+                lost,
+                Err(PlatformWalletError::TransactionSuperseded { .. }),
+                "{funding_type:?}, round {round}"
+            );
+            let released = persistence.released.lock().unwrap();
+            assert_eq!(released.len(), round as usize, "{funding_type:?}");
+            assert!(released.iter().all(|(_, _, index, _)| *index == 0));
+        }
+        assert_eq!(broadcaster.sent(), 0);
+        assert!(manager.list_tracked_locks().await.is_empty());
+        assert!(persistence.rows_on_disk().is_empty());
+    }
+}
+
 /// No resume can finish it, so it is not kept for one, unlike a rejected lock.
 #[tokio::test]
 async fn should_not_put_back_a_superseded_lock_whose_removal_was_not_durable() {
@@ -6815,7 +6868,7 @@ async fn should_hold_the_lock_when_the_proof_half_fails_after_the_broadcast() {
     *persistence.record.lock().unwrap() = Some(TransactionRecord::new(
         transaction,
         fixtures::BIP44,
-        TransactionContext::InstantSend(InstantLock::default()),
+        TransactionContext::InstantSend(dashcore::InstantLock::default()),
         TransactionType::Standard,
         TransactionDirection::Outgoing,
         Vec::new(),

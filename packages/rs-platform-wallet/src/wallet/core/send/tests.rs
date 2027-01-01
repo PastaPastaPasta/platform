@@ -236,7 +236,7 @@ async fn should_count_the_sweep_of_a_child_of_the_loser() {
 
     assert_matches!(
         sent,
-        Err(BroadcastError::Superseded { txid, by })
+        Err(BroadcastError::Superseded { txid, by, sent: false })
             if txid == child.txid() && by == winner.txid()
     );
     assert_eq!(payer.core.broadcaster.sent(), 0);

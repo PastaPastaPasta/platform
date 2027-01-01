@@ -30,7 +30,12 @@ pub enum BroadcastError {
     #[error(
         "transaction {txid} can never confirm: transaction {by} already spent a coin it depends on"
     )]
-    Superseded { txid: Txid, by: Txid },
+    Superseded {
+        txid: Txid,
+        by: Txid,
+        /// Whether this send tried a peer, which may hold the transaction then.
+        sent: bool,
+    },
 }
 
 impl BroadcastError {
@@ -53,7 +58,7 @@ impl From<BroadcastError> for PlatformWalletError {
             BroadcastError::MaybeSent { reason } => {
                 PlatformWalletError::TransactionBroadcastUnconfirmed(reason)
             }
-            BroadcastError::Superseded { txid, by } => {
+            BroadcastError::Superseded { txid, by, .. } => {
                 PlatformWalletError::TransactionSuperseded { txid, by }
             }
         }

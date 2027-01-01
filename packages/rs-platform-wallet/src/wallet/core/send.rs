@@ -129,14 +129,22 @@ pub(crate) async fn send<B: TransactionBroadcaster + ?Sized>(
         .map(|generation| generation.sends_in_flight().watch(transaction));
     let winner = || winner_over(ledger, transaction, watched.as_ref());
     if let Some(by) = winner().await {
-        return Err(BroadcastError::Superseded { txid, by });
+        return Err(BroadcastError::Superseded {
+            txid,
+            by,
+            sent: false,
+        });
     }
     let unknown = match broadcaster.broadcast(transaction).await {
         Err(unknown @ BroadcastError::MaybeSent { .. }) => unknown,
         known => return known,
     };
     match winner().await {
-        Some(by) => Err(BroadcastError::Superseded { txid, by }),
+        Some(by) => Err(BroadcastError::Superseded {
+            txid,
+            by,
+            sent: true,
+        }),
         None => Err(unknown),
     }
 }

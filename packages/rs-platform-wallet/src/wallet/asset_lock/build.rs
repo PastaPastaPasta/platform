@@ -2118,11 +2118,18 @@ impl<B: TransactionBroadcaster + ?Sized> AssetLockManager<B> {
         if let Err(e) = broadcast_outcome {
             if e.frees_inputs() {
                 let superseded = matches!(e, BroadcastError::Superseded { .. });
+                let mut peer_may_hold_it =
+                    matches!(e, BroadcastError::Superseded { sent: true, .. });
                 let mut cs_untrack = self.untrack_asset_lock(&out_point).await;
                 // The sweep that tells the send it lost also drops the row, from another task: a
                 // row already gone is as good as removed here, and still has the cleanup to come.
-                if superseded && self.tracked_resume_metadata(&out_point).await.is_none() {
+                if superseded
+                    && !cs_untrack.removed.contains(&out_point)
+                    && self.tracked_resume_metadata(&out_point).await.is_none()
+                {
                     cs_untrack.removed.insert(out_point);
+                    // The sweep drops only what the wallet saw on the network.
+                    peer_may_hold_it = true;
                 }
                 let removed_built_row = cs_untrack.removed.contains(&out_point);
                 // The row of a drain, of a lock funding an identity and of an
@@ -2230,9 +2237,8 @@ impl<B: TransactionBroadcaster + ?Sized> AssetLockManager<B> {
                     // a handed-back index would let the next lock share its
                     // funding address. Those keep the index used.
                     //
-                    // So does a superseded lock: its send tried peers, so one
-                    // may hold it and its funding key, though it can no longer
-                    // confirm.
+                    // So does a superseded lock that a peer may hold, with its
+                    // funding key, though it can no longer confirm.
                     //
                     // Under the build→persist gate, as on the pre-broadcast
                     // exits: a build that ran while this lock was out
@@ -2242,7 +2248,7 @@ impl<B: TransactionBroadcaster + ?Sized> AssetLockManager<B> {
                     // marked used again on disk and skipped after a restart.
                     // Lock order is the one every build takes: this gate,
                     // then the manager.
-                    if removal_must_be_durable && !superseded {
+                    if removal_must_be_durable && !peer_may_hold_it {
                         let build_persist_guard = self.operations.build_persist_serial.lock().await;
                         self.hand_back_unsent_funding_index(
                             &in_broadcast_pin,
