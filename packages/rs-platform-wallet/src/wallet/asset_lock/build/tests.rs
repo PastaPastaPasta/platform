@@ -3084,6 +3084,55 @@ async fn should_hand_back_the_funding_index_of_a_lock_superseded_before_its_send
     }
 }
 
+/// This send tried no peer, but the row it published is gone: a resume that took the row may have
+/// handed the lock to one. Its coin is free, its funding key stays used.
+#[tokio::test]
+async fn should_keep_the_funding_index_of_an_unsent_superseded_lock_whose_row_is_gone() {
+    for funding_type in OWN_IDENTITY_FUNDINGS {
+        let broadcaster = Arc::new(UnansweredBroadcaster::default());
+        let (manager, signer, persistence) =
+            funded_asset_lock_manager(Arc::clone(&broadcaster)).await;
+        let lost = manager
+            .broadcast_funded_asset_lock_tracked(
+                AssetLockBuildAmount::Exact(1_000_000),
+                &ASSET_LOCK_FUNDING_SOURCES,
+                0,
+                funding_type,
+                0,
+                None,
+                &signer,
+                None,
+                None,
+                |out_point| {
+                    let mut wallets = manager.core.wallet_manager.try_write().unwrap();
+                    let info = wallets.info_mut(&manager.core.wallet_id);
+                    let row = info.tracked_asset_locks.remove(&out_point).unwrap();
+                    fixtures::see_transaction(
+                        &mut info.core_wallet,
+                        fixtures::transaction(2, row.transaction.input, Vec::new()),
+                        TransactionContext::InstantSend(dashcore::InstantLock::default()),
+                    );
+                },
+            )
+            .await;
+
+        assert_matches!(lost, Err(PlatformWalletError::TransactionSuperseded { .. }));
+        assert_eq!(broadcaster.sent(), 0);
+        assert!(persistence.released.lock().unwrap().is_empty());
+        let wallets = manager.core.wallet_manager.read().await;
+        let core = &wallets.info(&manager.core.wallet_id).core_wallet;
+        let used = (core.accounts.all_accounts().into_iter())
+            .filter(|account| {
+                account.managed_account_type().to_account_type()
+                    == funding_account_type(funding_type, ChildIndex::ZERO)
+            })
+            .flat_map(|account| account.managed_account_type().address_pools())
+            .filter_map(|pool| pool.highest_used())
+            .collect::<Vec<_>>();
+        assert_eq!(used, [0], "{funding_type:?}");
+    }
+}
+
 /// No resume can finish it, so it is not kept for one, unlike a rejected lock.
 #[tokio::test]
 async fn should_not_put_back_a_superseded_lock_whose_removal_was_not_durable() {

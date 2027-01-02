@@ -2128,7 +2128,8 @@ impl<B: TransactionBroadcaster + ?Sized> AssetLockManager<B> {
                     && self.tracked_resume_metadata(&out_point).await.is_none()
                 {
                     cs_untrack.removed.insert(out_point);
-                    // The sweep drops only what the wallet saw on the network.
+                    // Who dropped it knows more: the sweep saw the lock on the network, and a
+                    // resume may have sent it.
                     peer_may_hold_it = true;
                 }
                 let removed_built_row = cs_untrack.removed.contains(&out_point);
