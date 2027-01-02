@@ -1234,6 +1234,41 @@ async fn should_store_the_coins_of_a_replayed_lock_with_the_block_of_the_coin_it
     assert_eq!(outpoints_of(&core.new_utxos), [change_of(&lock)]);
 }
 
+/// A host that takes a lock out of the wallet and its store while news of the lock's coin waits to
+/// be stored: what is stored afterwards no longer has the lock's change.
+#[tokio::test]
+async fn should_not_store_the_coins_of_a_lock_taken_out_while_event_writes_are_held() {
+    let (mut host, coins) = Host::holding(1).await;
+    let change = host.change_address();
+    let send = transaction_spending(coins[0], &[change], COIN - FEE);
+    host.ctx
+        .check_transaction(&send, TransactionContext::Mempool)
+        .await;
+    let lock = host.lock_spending(&[OutPoint::new(send.txid(), 0)], COIN - FEE, 0);
+    host.locks = vec![row(&lock, AssetLockStatus::Broadcast)];
+    let loaded = host.load().await;
+
+    let held = loaded.manager.hold_event_writes().await;
+    loaded.mine(&send, 200).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(loaded.manager.persister.stored_changesets().is_empty());
+    {
+        let mut wm = loaded.manager.wallet_manager.write().await;
+        let accounts = &mut wm.info_mut(&loaded.wallet_id).core_wallet.accounts;
+        for mut account in accounts.all_accounts_mut() {
+            account.transactions_mut().remove(&lock.txid());
+            if let Some(funds) = account.as_funds_mut() {
+                funds.utxos.remove(&change_of(&lock));
+            }
+        }
+    }
+    drop(held);
+
+    let core = loaded.first_stored_transaction().await;
+    assert!(core.records.iter().any(|record| record.txid == send.txid()));
+    assert!(!outpoints_of(&core.new_utxos).contains(&change_of(&lock)));
+}
+
 #[tokio::test]
 async fn should_free_the_inputs_once_the_row_is_gone() {
     let (mut host, coins) = Host::holding(1).await;

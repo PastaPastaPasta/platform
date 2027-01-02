@@ -1,6 +1,7 @@
 //! Read-only accessors on [`PlatformWalletManager`].
 
 use dashcore::eddsa::{EddsaPkBytes, EddsaPkHash};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use dashcore::{OutPoint, Txid};
@@ -13,7 +14,7 @@ use key_wallet::managed_account::transaction_record::TransactionRecord;
 use key_wallet::utxo::Utxo;
 use key_wallet::WalletCoreBalance;
 
-use crate::changeset::{PersistenceCapabilities, PlatformWalletPersistence};
+use crate::changeset::{DurableCursor, PersistenceCapabilities, PlatformWalletPersistence};
 use crate::manager::dashpay_sync::DashPaySyncManager;
 use crate::manager::dpns_sync::DpnsSyncManager;
 use crate::manager::identity_sync::IdentitySyncManager;
@@ -27,6 +28,14 @@ use crate::wallet::asset_lock::UNKNOWN_REGISTRATION_SLOT;
 use crate::wallet::core::account_balance::own_account_balance;
 use crate::wallet::platform_wallet::WalletId;
 use crate::wallet::PlatformWallet;
+
+/// No wallet event is written to the store while this lives
+/// ([`PlatformWalletManager::hold_event_writes`]).
+#[must_use]
+#[derive(Debug)]
+pub struct EventWritesHeld {
+    _cursors: tokio::sync::OwnedMutexGuard<BTreeMap<WalletId, DurableCursor>>,
+}
 
 /// Result of [`PlatformWalletManager::provider_masternode_txs_blocking`]: the wallet's network (for
 /// base58 address encoding on the FFI side), its retained provider special transactions with their
@@ -625,6 +634,20 @@ impl<P: PlatformWalletPersistence + 'static> PlatformWalletManager<P> {
     #[cfg(feature = "shielded")]
     pub fn shielded_sync_arc(&self) -> Arc<ShieldedSyncManager> {
         Arc::clone(&self.shielded_sync_manager)
+    }
+
+    /// Waits until no wallet event is on its way into the store, and keeps the next ones out while
+    /// the guard lives.
+    ///
+    /// An event's round is read from the wallet's memory and written a moment later. A host that
+    /// takes a transaction out of the wallet and the store by itself holds this from before the one
+    /// until after the other, or a round read in between puts the transaction's coins back.
+    ///
+    /// Take it before the wallet manager's lock, never after: the event adapter does.
+    pub async fn hold_event_writes(&self) -> EventWritesHeld {
+        EventWritesHeld {
+            _cursors: Arc::clone(&self.durable_cursors.cursors).lock_owned().await,
+        }
     }
 
     /// Get a clone of a wallet by its ID.
